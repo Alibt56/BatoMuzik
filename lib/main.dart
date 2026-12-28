@@ -11,7 +11,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await JustAudioBackground.init(
     androidNotificationChannelId: 'com.ali.ytm_player.channel.audio',
-    androidNotificationChannelName: 'Müzik Oynatma',
+    androidNotificationChannelName: 'BatoMuzik Oynatma',
     androidNotificationOngoing: true,
   );
   runApp(const MusicApp());
@@ -23,7 +23,7 @@ class MusicApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Müzik Çalar',
+      title: 'BatoMuzik',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF030303),
@@ -604,7 +604,7 @@ class _MainShellState extends State<MainShell> {
                 child: Icon(Icons.play_arrow, color: Colors.white, size: 18),
               ),
               SizedBox(width: 10),
-              Text('Müzik', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+              Text('BatoMuzik', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
             ],
           ),
           const SizedBox(height: 16),
