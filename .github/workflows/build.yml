@@ -41,41 +41,63 @@ jobs:
             sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/g' android/app/build.gradle
           fi
 
-          # Uygulama ikonunu yukle ve tum Android boyutlarina yerlestir
-          pip install --quiet pillow
-          python3 - << 'EOF'
-          import os
-          from PIL import Image, ImageDraw
+          # BatoMuzik ikonunu kodla (SVG) olustur ve Android boyutlarina cevir
+          sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin
+          cat << 'EOF' > icon.svg
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+            <defs>
+              <radialGradient id="glow" cx="50%" cy="44%" r="44%">
+                <stop offset="0%" stop-color="#FF0033" stop-opacity="0.6"/>
+                <stop offset="65%" stop-color="#CC0022" stop-opacity="0.22"/>
+                <stop offset="100%" stop-color="#0A0A0A" stop-opacity="0"/>
+              </radialGradient>
+              <radialGradient id="redCircle" cx="45%" cy="35%" r="65%">
+                <stop offset="0%" stop-color="#FF1A40"/>
+                <stop offset="72%" stop-color="#D40024"/>
+                <stop offset="100%" stop-color="#8F0018"/>
+              </radialGradient>
+            </defs>
 
-          icon_path = None
-          for candidate in ["icon.png", "icon.jpg", "icon.jpeg"]:
-              if os.path.exists(candidate):
-                  icon_path = candidate
-                  break
+            <!-- Siyah arka plan -->
+            <rect width="1024" height="1024" fill="#0A0A0A"/>
 
-          if icon_path:
-              img = Image.open(icon_path).convert("RGBA")
-          else:
-              size = 1024
-              img = Image.new("RGBA", (size, size), (12, 12, 12, 255))
-              draw = ImageDraw.Draw(img)
-              draw.ellipse([120, 120, 904, 904], fill=(255, 0, 51, 255))
-              draw.ellipse([215, 215, 809, 809], outline=(255, 255, 255, 255), width=28)
-              draw.polygon([(425, 345), (425, 679), (705, 512)], fill=(255, 255, 255, 255))
+            <!-- Kirmizi dis parlama -->
+            <circle cx="512" cy="445" r="415" fill="url(#glow)"/>
 
-          sizes = {
-              "mipmap-mdpi": 48,
-              "mipmap-hdpi": 72,
-              "mipmap-xhdpi": 96,
-              "mipmap-xxhdpi": 144,
-              "mipmap-xxxhdpi": 192,
-          }
-          for folder, px in sizes.items():
-              out_dir = f"android/app/src/main/res/{folder}"
-              os.makedirs(out_dir, exist_ok=True)
-              resized = img.resize((px, px), Image.LANCZOS)
-              resized.save(f"{out_dir}/ic_launcher.png")
+            <!-- Ana kirmizi daire ve ince halkalar -->
+            <circle cx="512" cy="445" r="295" fill="url(#redCircle)"/>
+            <circle cx="512" cy="445" r="268" fill="none" stroke="#FF4D6A" stroke-width="5" stroke-opacity="0.35"/>
+            <circle cx="512" cy="445" r="242" fill="none" stroke="#660011" stroke-width="4" stroke-opacity="0.45"/>
+
+            <!-- Beyaz B harfi govdesi -->
+            <path d="M 405,365 L 405,295 L 515,295 C 605,295 625,348 615,392 C 608,422 585,438 560,445 C 590,453 618,476 622,516 C 626,570 595,598 515,598 L 405,598 L 405,528"
+                  fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+
+            <!-- Ortadaki beyaz oynat ucgeni -->
+            <path d="M 466,378 L 578,445 L 466,512 Z"
+                  fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linejoin="round"/>
+
+            <!-- Sol taraftaki ses dalgalari -->
+            <path d="M 428,408 A 54,54 0 0,0 428,482"
+                  fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round"/>
+            <path d="M 392,384 A 86,86 0 0,0 392,506"
+                  fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round"/>
+
+            <!-- Alt yazi -->
+            <text x="512" y="875" text-anchor="middle" fill="#FFFFFF"
+                  font-family="DejaVu Sans, Liberation Sans, sans-serif"
+                  font-weight="bold" font-size="112" letter-spacing="2">BatoMuzik</text>
+          </svg>
           EOF
+
+          rm -rf android/app/src/main/res/mipmap-anydpi*
+          for entry in "mipmap-mdpi:48" "mipmap-hdpi:72" "mipmap-xhdpi:96" "mipmap-xxhdpi:144" "mipmap-xxxhdpi:192"; do
+            folder="${entry%%:*}"
+            px="${entry##*:}"
+            mkdir -p "android/app/src/main/res/$folder"
+            rsvg-convert -w "$px" -h "$px" icon.svg -o "android/app/src/main/res/$folder/ic_launcher.png"
+          done
+          rm -f icon.svg
 
           # AndroidManifest.xml izinleri, uygulama adi ve arka plan servisi
           python3 - << 'EOF'
