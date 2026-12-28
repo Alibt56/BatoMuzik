@@ -263,8 +263,9 @@ class _MainShellState extends State<MainShell> {
 
   Future<Uri?> _resolvePlayableUrl(String videoId) async {
     final clientSets = [
-      [YoutubeApiClient.ios, YoutubeApiClient.android],
-      [YoutubeApiClient.tv, YoutubeApiClient.safari],
+      [YoutubeApiClient.androidVr],
+      [YoutubeApiClient.ios],
+      [YoutubeApiClient.tv],
       null,
     ];
 
@@ -274,7 +275,9 @@ class _MainShellState extends State<MainShell> {
             ? await _yt.videos.streamsClient.getManifest(videoId, ytClients: clients)
             : await _yt.videos.streamsClient.getManifest(videoId);
 
-        final mp4Audio = manifest.audioOnly.where((s) => s.container.name == 'mp4').toList();
+        final mp4Audio = manifest.audioOnly
+            .where((s) => s.container.name.toLowerCase() == 'mp4')
+            .toList();
         if (mp4Audio.isNotEmpty) {
           mp4Audio.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
           return mp4Audio.first.url;
@@ -308,14 +311,10 @@ class _MainShellState extends State<MainShell> {
 
     try {
       final url = await _resolvePlayableUrl(song.id);
-      if (url == null) throw Exception('Akış bulunamadı');
+      if (url == null) throw Exception('Ses akışı alınamadı');
 
       final source = AudioSource.uri(
         url,
-        headers: const {
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-        },
         tag: MediaItem(
           id: song.id,
           title: song.title,
@@ -326,27 +325,13 @@ class _MainShellState extends State<MainShell> {
       await _player.setAudioSource(source);
       await _player.play();
     } catch (e) {
-      try {
-        // Yedek: muxed akis ile tekrar dene
-        final manifest = await _yt.videos.streamsClient.getManifest(song.id);
-        final fallbackUrl = manifest.muxed.withHighestBitrate().url;
-        final source = AudioSource.uri(
-          fallbackUrl,
-          tag: MediaItem(
-            id: song.id,
-            title: song.title,
-            artist: song.artist,
-            artUri: Uri.parse(song.thumb),
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Hata: $e'),
+            duration: const Duration(seconds: 6),
           ),
         );
-        await _player.setAudioSource(source);
-        await _player.play();
-      } catch (_) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Şarkı başlatılamadı, tekrar deneyin.')),
-          );
-        }
       }
     } finally {
       if (mounted) setState(() => _isLoadingAudio = false);
