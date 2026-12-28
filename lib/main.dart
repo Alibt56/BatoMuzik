@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
@@ -103,11 +104,14 @@ class _MainShellState extends State<MainShell> {
   final AudioPlayer _player = AudioPlayer();
   final SpeechToText _speech = SpeechToText();
   final TextEditingController _searchCtrl = TextEditingController();
+  final Random _rng = Random();
 
   int _tabIndex = 0;
   bool _isSearching = false;
   bool _isListening = false;
   bool _isLoadingAudio = false;
+  bool _isShuffle = false;
+  bool _isRepeatOne = false;
 
   List<Song> _searchResults = [];
   List<String> _searchHistory = [];
@@ -128,7 +132,12 @@ class _MainShellState extends State<MainShell> {
     _loadData();
     _player.playerStateStream.listen((state) {
       if (state.processingState == ProcessingState.completed) {
-        _playNext();
+        if (_isRepeatOne) {
+          _player.seek(Duration.zero);
+          _player.play();
+        } else {
+          _playNext();
+        }
       }
       if (mounted) setState(() {});
     });
@@ -252,6 +261,37 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
+  Future<Uri?> _resolvePlayableUrl(String videoId) async {
+    final clientSets = [
+      [YoutubeApiClient.ios, YoutubeApiClient.android],
+      [YoutubeApiClient.tv, YoutubeApiClient.safari],
+      null,
+    ];
+
+    for (final clients in clientSets) {
+      try {
+        final manifest = clients != null
+            ? await _yt.videos.streamsClient.getManifest(videoId, ytClients: clients)
+            : await _yt.videos.streamsClient.getManifest(videoId);
+
+        final mp4Audio = manifest.audioOnly.where((s) => s.container.name == 'mp4').toList();
+        if (mp4Audio.isNotEmpty) {
+          mp4Audio.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
+          return mp4Audio.first.url;
+        }
+        if (manifest.audioOnly.isNotEmpty) {
+          return manifest.audioOnly.withHighestBitrate().url;
+        }
+        if (manifest.muxed.isNotEmpty) {
+          return manifest.muxed.withHighestBitrate().url;
+        }
+      } catch (_) {
+        continue;
+      }
+    }
+    return null;
+  }
+
   Future<void> _playQueue(List<Song> songs, int index) async {
     if (index < 0 || index >= songs.length) return;
     setState(() {
@@ -267,10 +307,15 @@ class _MainShellState extends State<MainShell> {
     _saveData();
 
     try {
-      final manifest = await _yt.videos.streamsClient.getManifest(song.id);
-      final audioStream = manifest.audioOnly.withHighestBitrate();
+      final url = await _resolvePlayableUrl(song.id);
+      if (url == null) throw Exception('Akış bulunamadı');
+
       final source = AudioSource.uri(
-        audioStream.url,
+        url,
+        headers: const {
+          'User-Agent':
+              'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+        },
         tag: MediaItem(
           id: song.id,
           title: song.title,
@@ -281,10 +326,27 @@ class _MainShellState extends State<MainShell> {
       await _player.setAudioSource(source);
       await _player.play();
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Şarkı başlatılamadı, tekrar deneyin.')),
+      try {
+        // Yedek: muxed akis ile tekrar dene
+        final manifest = await _yt.videos.streamsClient.getManifest(song.id);
+        final fallbackUrl = manifest.muxed.withHighestBitrate().url;
+        final source = AudioSource.uri(
+          fallbackUrl,
+          tag: MediaItem(
+            id: song.id,
+            title: song.title,
+            artist: song.artist,
+            artUri: Uri.parse(song.thumb),
+          ),
         );
+        await _player.setAudioSource(source);
+        await _player.play();
+      } catch (_) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Şarkı başlatılamadı, tekrar deneyin.')),
+          );
+        }
       }
     } finally {
       if (mounted) setState(() => _isLoadingAudio = false);
@@ -292,12 +354,18 @@ class _MainShellState extends State<MainShell> {
   }
 
   void _playNext() {
-    if (_queueIndex + 1 < _queue.length) {
+    if (_queue.isEmpty) return;
+    if (_isShuffle && _queue.length > 1) {
+      int nextIdx = _rng.nextInt(_queue.length);
+      if (nextIdx == _queueIndex) nextIdx = (nextIdx + 1) % _queue.length;
+      _playQueue(_queue, nextIdx);
+    } else if (_queueIndex + 1 < _queue.length) {
       _playQueue(_queue, _queueIndex + 1);
     }
   }
 
   void _playPrev() {
+    if (_queue.isEmpty) return;
     if (_queueIndex - 1 >= 0) {
       _playQueue(_queue, _queueIndex - 1);
     }
@@ -316,7 +384,7 @@ class _MainShellState extends State<MainShell> {
     _saveData();
   }
 
-  void _showCreatePlaylistDialog() {
+  void _showCreatePlaylistDialog({Song? autoAddSong}) {
     final ctrl = TextEditingController();
     showDialog(
       context: context,
@@ -326,7 +394,7 @@ class _MainShellState extends State<MainShell> {
         content: TextField(
           controller: ctrl,
           autofocus: true,
-          decoration: const InputDecoration(hintText: 'Liste adı girin'),
+          decoration: const InputDecoration(hintText: 'Grup / liste adı girin'),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('İptal')),
@@ -334,9 +402,19 @@ class _MainShellState extends State<MainShell> {
             onPressed: () {
               final name = ctrl.text.trim();
               if (name.isNotEmpty) {
-                setState(() => _playlists.add(UserPlaylist(name: name, songs: [])));
+                setState(() {
+                  _playlists.add(UserPlaylist(
+                    name: name,
+                    songs: autoAddSong != null ? [autoAddSong] : [],
+                  ));
+                });
                 _saveData();
                 Navigator.pop(context);
+                if (autoAddSong != null) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('"$name" grubuna eklendi')),
+                  );
+                }
               }
             },
             child: const Text('Oluştur'),
@@ -350,45 +428,108 @@ class _MainShellState extends State<MainShell> {
     showModalBottomSheet(
       context: context,
       backgroundColor: const Color(0xFF181818),
-      builder: (_) => SafeArea(
-        child: Column(
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (_) => StatefulBuilder(
+        builder: (ctx, setSheetState) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Kitaplığa Ekle',
+                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+                ListTile(
+                  leading: Icon(
+                    _isLiked(song) ? Icons.thumb_up : Icons.thumb_up_outlined,
+                    color: _isLiked(song) ? const Color(0xFFFF0033) : Colors.white,
+                  ),
+                  title: const Text('Beğendiğim müzikler'),
+                  trailing: Icon(
+                    _isLiked(song) ? Icons.check_circle : Icons.circle_outlined,
+                    color: _isLiked(song) ? Colors.white : Colors.white38,
+                  ),
+                  onTap: () {
+                    _toggleLike(song);
+                    setSheetState(() {});
+                  },
+                ),
+                const Divider(color: Colors.white12),
+                ..._playlists.map((pl) {
+                  final exists = pl.songs.any((s) => s.id == song.id);
+                  return ListTile(
+                    leading: const Icon(Icons.queue_music, color: Colors.white70),
+                    title: Text(pl.name),
+                    subtitle: Text('${pl.songs.length} parça', style: const TextStyle(color: Colors.white54)),
+                    trailing: Icon(
+                      exists ? Icons.check_circle : Icons.circle_outlined,
+                      color: exists ? Colors.white : Colors.white38,
+                    ),
+                    onTap: () {
+                      setState(() {
+                        if (exists) {
+                          pl.songs.removeWhere((s) => s.id == song.id);
+                        } else {
+                          pl.songs.add(song);
+                        }
+                      });
+                      _saveData();
+                      setSheetState(() {});
+                    },
+                  );
+                }),
+                ListTile(
+                  leading: const Icon(Icons.add_circle_outline, color: Colors.white),
+                  title: const Text('Yeni grup / liste oluştur'),
+                  onTap: () {
+                    Navigator.pop(context);
+                    _showCreatePlaylistDialog(autoAddSong: song);
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _playerActionPill({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool active = false,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        decoration: BoxDecoration(
+          color: active ? Colors.white : const Color(0xFF262626),
+          borderRadius: BorderRadius.circular(24),
+        ),
+        child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ListTile(
-              leading: Icon(
-                _isLiked(song) ? Icons.thumb_up : Icons.thumb_up_outlined,
-                color: Colors.white,
+            Icon(icon, size: 18, color: active ? Colors.black : Colors.white),
+            const SizedBox(width: 8),
+            Text(
+              label,
+              style: TextStyle(
+                color: active ? Colors.black : Colors.white,
+                fontWeight: FontWeight.w600,
+                fontSize: 13,
               ),
-              title: Text(_isLiked(song) ? 'Beğenilenlerden çıkar' : 'Beğendiğim müziklere ekle'),
-              onTap: () {
-                _toggleLike(song);
-                Navigator.pop(context);
-              },
             ),
-            const Divider(color: Colors.white12),
-            ListTile(
-              leading: const Icon(Icons.add, color: Colors.white),
-              title: const Text('Yeni oynatma listesi oluştur'),
-              onTap: () {
-                Navigator.pop(context);
-                _showCreatePlaylistDialog();
-              },
-            ),
-            ..._playlists.map((pl) => ListTile(
-                  leading: const Icon(Icons.queue_music, color: Colors.white70),
-                  title: Text(pl.name),
-                  subtitle: Text('${pl.songs.length} parça'),
-                  onTap: () {
-                    if (!pl.songs.any((s) => s.id == song.id)) {
-                      setState(() => pl.songs.add(song));
-                      _saveData();
-                    }
-                    Navigator.pop(context);
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('"${pl.name}" listesine eklendi')),
-                    );
-                  },
-                )),
           ],
         ),
       ),
@@ -400,15 +541,14 @@ class _MainShellState extends State<MainShell> {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF0A0A0A),
+      backgroundColor: const Color(0xFF140709),
       builder: (_) => StatefulBuilder(
         builder: (context, setModalState) {
           final song = _currentSong!;
           return SafeArea(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
               child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -417,54 +557,75 @@ class _MainShellState extends State<MainShell> {
                         icon: const Icon(Icons.keyboard_arrow_down, size: 32),
                         onPressed: () => Navigator.pop(context),
                       ),
-                      const Text('Şimdi Çalınıyor', style: TextStyle(fontWeight: FontWeight.bold)),
+                      const Text('BatoMuzik', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
                       IconButton(
-                        icon: const Icon(Icons.playlist_add),
+                        icon: const Icon(Icons.more_vert),
                         onPressed: () => _showAddToPlaylistSheet(song),
                       ),
                     ],
                   ),
                   const Spacer(),
                   ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
-                    child: Image.network(song.thumb, width: 300, height: 300, fit: BoxFit.cover),
+                    borderRadius: BorderRadius.circular(14),
+                    child: Image.network(song.thumb, width: 310, height: 310, fit: BoxFit.cover),
                   ),
                   const SizedBox(height: 28),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              song.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              song.artist,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(color: Colors.white70, fontSize: 15),
-                            ),
-                          ],
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          song.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
                         ),
-                      ),
-                      IconButton(
-                        icon: Icon(
-                          _isLiked(song) ? Icons.thumb_up : Icons.thumb_up_outlined,
-                          color: _isLiked(song) ? Colors.white : Colors.white70,
+                        const SizedBox(height: 4),
+                        Text(
+                          song.artist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white70, fontSize: 15),
                         ),
-                        onPressed: () {
-                          _toggleLike(song);
-                          setModalState(() {});
-                        },
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 18),
+                  SizedBox(
+                    height: 42,
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      children: [
+                        _playerActionPill(
+                          icon: Icons.playlist_add,
+                          label: 'Ekle',
+                          onTap: () => _showAddToPlaylistSheet(song),
+                        ),
+                        const SizedBox(width: 10),
+                        _playerActionPill(
+                          icon: _isLiked(song) ? Icons.thumb_up : Icons.thumb_up_outlined,
+                          label: _isLiked(song) ? 'Beğenildi' : 'Beğen',
+                          active: _isLiked(song),
+                          onTap: () {
+                            _toggleLike(song);
+                            setModalState(() {});
+                          },
+                        ),
+                        const SizedBox(width: 10),
+                        _playerActionPill(
+                          icon: Icons.repeat_one,
+                          label: 'Tekrarla',
+                          active: _isRepeatOne,
+                          onTap: () {
+                            setState(() => _isRepeatOne = !_isRepeatOne);
+                            setModalState(() {});
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 20),
                   StreamBuilder<Duration>(
                     stream: _player.positionStream,
                     builder: (_, snap) {
@@ -491,10 +652,17 @@ class _MainShellState extends State<MainShell> {
                       );
                     },
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
                   Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
+                      IconButton(
+                        icon: Icon(Icons.shuffle, color: _isShuffle ? Colors.white : Colors.white54),
+                        onPressed: () {
+                          setState(() => _isShuffle = !_isShuffle);
+                          setModalState(() {});
+                        },
+                      ),
                       IconButton(
                         icon: const Icon(Icons.skip_previous, size: 40),
                         onPressed: () {
@@ -524,6 +692,16 @@ class _MainShellState extends State<MainShell> {
                         icon: const Icon(Icons.skip_next, size: 40),
                         onPressed: () {
                           _playNext();
+                          setModalState(() {});
+                        },
+                      ),
+                      IconButton(
+                        icon: Icon(
+                          _isRepeatOne ? Icons.repeat_one : Icons.repeat,
+                          color: _isRepeatOne ? Colors.white : Colors.white54,
+                        ),
+                        onPressed: () {
+                          setState(() => _isRepeatOne = !_isRepeatOne);
                           setModalState(() {});
                         },
                       ),
@@ -869,7 +1047,7 @@ class _MainShellState extends State<MainShell> {
             child: FloatingActionButton.extended(
               backgroundColor: Colors.white,
               foregroundColor: Colors.black,
-              onPressed: _showCreatePlaylistDialog,
+              onPressed: () => _showCreatePlaylistDialog(),
               icon: const Icon(Icons.add),
               label: const Text('Yeni', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
