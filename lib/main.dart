@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -261,19 +262,26 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  Future<Uri?> _resolvePlayableUrl(String videoId) async {
+  Future<Uri> _resolvePlayableUrl(String videoId) async {
+    String lastError = 'Bilinmeyen hata';
+
+    // 1. Yontem: youtube_explode_dart istemcileri
     final clientSets = [
-      [YoutubeApiClient.androidVr],
-      [YoutubeApiClient.ios],
+      [YoutubeApiClient.safari],
       [YoutubeApiClient.tv],
+      [YoutubeApiClient.androidVr],
       null,
     ];
 
     for (final clients in clientSets) {
       try {
         final manifest = clients != null
-            ? await _yt.videos.streamsClient.getManifest(videoId, ytClients: clients)
-            : await _yt.videos.streamsClient.getManifest(videoId);
+            ? await _yt.videos.streamsClient
+                .getManifest(videoId, ytClients: clients)
+                .timeout(const Duration(seconds: 6))
+            : await _yt.videos.streamsClient
+                .getManifest(videoId)
+                .timeout(const Duration(seconds: 6));
 
         final mp4Audio = manifest.audioOnly
             .where((s) => s.container.name.toLowerCase() == 'mp4')
@@ -288,11 +296,71 @@ class _MainShellState extends State<MainShell> {
         if (manifest.muxed.isNotEmpty) {
           return manifest.muxed.withHighestBitrate().url;
         }
-      } catch (_) {
-        continue;
+      } catch (e) {
+        lastError = 'YT: $e';
       }
     }
-    return null;
+
+    // 2. Yontem: Piped API yedek sunuculari
+    final pipedHosts = [
+      'https://api.piped.private.coffee',
+      'https://pipedapi.kavin.rocks',
+      'https://pipedapi.adminforge.de',
+    ];
+
+    for (final host in pipedHosts) {
+      try {
+        final res = await http
+            .get(Uri.parse('$host/streams/$videoId'))
+            .timeout(const Duration(seconds: 6));
+        if (res.statusCode == 200) {
+          final data = jsonDecode(res.body);
+          final streams = (data['audioStreams'] as List?) ?? [];
+          if (streams.isNotEmpty) {
+            final m4a = streams.where((s) => (s['mimeType'] ?? '').toString().contains('mp4')).toList();
+            final picked = m4a.isNotEmpty ? m4a.first : streams.first;
+            final urlStr = picked['url']?.toString();
+            if (urlStr != null && urlStr.isNotEmpty) {
+              return Uri.parse(urlStr);
+            }
+          }
+        }
+      } catch (e) {
+        lastError = 'Piped: $e';
+      }
+    }
+
+    // 3. Yontem: Invidious API yedek sunuculari
+    final invidiousHosts = [
+      'https://inv.nadeko.net',
+      'https://yewtu.be',
+      'https://invidious.nerdvpn.de',
+    ];
+
+    for (final host in invidiousHosts) {
+      try {
+        final res = await http
+            .get(Uri.parse('$host/api/v1/videos/$videoId?local=true'))
+            .timeout(const Duration(seconds: 6));
+        if (res.statusCode == 200) {
+          final data = jsonDecode(res.body);
+          final formats = (data['adaptiveFormats'] as List?) ?? [];
+          final audioFormats = formats
+              .where((f) => (f['type'] ?? '').toString().startsWith('audio/'))
+              .toList();
+          if (audioFormats.isNotEmpty) {
+            final urlStr = audioFormats.first['url']?.toString();
+            if (urlStr != null && urlStr.isNotEmpty) {
+              return Uri.parse(urlStr);
+            }
+          }
+        }
+      } catch (e) {
+        lastError = 'Invidious: $e';
+      }
+    }
+
+    throw Exception(lastError);
   }
 
   Future<void> _playQueue(List<Song> songs, int index) async {
@@ -311,7 +379,6 @@ class _MainShellState extends State<MainShell> {
 
     try {
       final url = await _resolvePlayableUrl(song.id);
-      if (url == null) throw Exception('Ses akışı alınamadı');
 
       final source = AudioSource.uri(
         url,
