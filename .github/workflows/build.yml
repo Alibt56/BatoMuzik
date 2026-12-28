@@ -1,4 +1,4 @@
-name: Android APK Derle
+name: BatoMuzik APK Derle
 
 on:
   push:
@@ -41,7 +41,43 @@ jobs:
             sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/g' android/app/build.gradle
           fi
 
-          # AndroidManifest.xml izinleri ve arka plan servisi
+          # Uygulama ikonunu yukle ve tum Android boyutlarina yerlestir
+          pip install --quiet pillow
+          python3 - << 'EOF'
+          import os
+          from PIL import Image, ImageDraw
+
+          icon_path = None
+          for candidate in ["icon.png", "icon.jpg", "icon.jpeg"]:
+              if os.path.exists(candidate):
+                  icon_path = candidate
+                  break
+
+          if icon_path:
+              img = Image.open(icon_path).convert("RGBA")
+          else:
+              size = 1024
+              img = Image.new("RGBA", (size, size), (12, 12, 12, 255))
+              draw = ImageDraw.Draw(img)
+              draw.ellipse([120, 120, 904, 904], fill=(255, 0, 51, 255))
+              draw.ellipse([215, 215, 809, 809], outline=(255, 255, 255, 255), width=28)
+              draw.polygon([(425, 345), (425, 679), (705, 512)], fill=(255, 255, 255, 255))
+
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          for folder, px in sizes.items():
+              out_dir = f"android/app/src/main/res/{folder}"
+              os.makedirs(out_dir, exist_ok=True)
+              resized = img.resize((px, px), Image.LANCZOS)
+              resized.save(f"{out_dir}/ic_launcher.png")
+          EOF
+
+          # AndroidManifest.xml izinleri, uygulama adi ve arka plan servisi
           python3 - << 'EOF'
           path = "android/app/src/main/AndroidManifest.xml"
           with open(path, "r", encoding="utf-8") as f:
@@ -79,7 +115,7 @@ jobs:
 
           text = text.replace("<application", perms + "\n    <application", 1)
           text = text.replace("</application>", services + "\n    </application>", 1)
-          text = text.replace('android:label="ytm_player"', 'android:label="Müzik Çalar"')
+          text = text.replace('android:label="ytm_player"', 'android:label="BatoMuzik"')
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(text)
@@ -93,5 +129,5 @@ jobs:
       - name: APK dosyasini yukle
         uses: actions/upload-artifact@v4
         with:
-          name: muzik-calar-apk
+          name: BatoMuzik-apk
           path: build/app/outputs/flutter-apk/app-release.apk
