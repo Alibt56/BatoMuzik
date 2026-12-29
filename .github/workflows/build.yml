@@ -28,7 +28,7 @@ jobs:
           mv pubspec.yaml.bak pubspec.yaml
           mv lib/main.dart.bak lib/main.dart
 
-          # MainActivity.kt: Gelismis WebView ses akisi yakalayici + YouTube Giris
+          # MainActivity.kt: WebView ses akisi + HTTP basliklari ile oynatma
           MAIN_KT=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
           cat << 'EOF' > "$MAIN_KT"
           package com.ali.ytm_player
@@ -132,15 +132,32 @@ jobs:
                   }
               }
 
+              private fun buildHeaders(): Map<String, String> {
+                  val headers = mutableMapOf(
+                      "User-Agent" to mobileUserAgent,
+                      "Referer" to "https://m.youtube.com/",
+                      "Origin" to "https://m.youtube.com"
+                  )
+                  val cookies = CookieManager.getInstance().getCookie("https://m.youtube.com")
+                  if (!cookies.isNullOrEmpty()) {
+                      headers["Cookie"] = cookies
+                  }
+                  return headers
+              }
+
               private fun extractAudioViaWebView(videoId: String, result: MethodChannel.Result) {
                   cleanupHiddenWebView()
                   val replied = AtomicBoolean(false)
 
                   fun deliverSuccess(url: String) {
                       if (replied.compareAndSet(false, true)) {
+                          val payload = mapOf(
+                              "url" to url,
+                              "headers" to buildHeaders()
+                          )
                           mainHandler.post {
                               cleanupHiddenWebView()
-                              result.success(url)
+                              result.success(payload)
                           }
                       }
                   }
