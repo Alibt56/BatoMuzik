@@ -28,7 +28,7 @@ jobs:
           mv pubspec.yaml.bak pubspec.yaml
           mv lib/main.dart.bak lib/main.dart
 
-          # MainActivity.kt: Gercek WebView ses akisi yakalayici + YouTube Giris
+          # MainActivity.kt: Gelismis WebView ses akisi yakalayici + YouTube Giris
           MAIN_KT=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
           cat << 'EOF' > "$MAIN_KT"
           package com.ali.ytm_player
@@ -40,6 +40,7 @@ jobs:
           import android.os.Looper
           import android.view.ViewGroup
           import android.webkit.CookieManager
+          import android.webkit.JavascriptInterface
           import android.webkit.WebResourceRequest
           import android.webkit.WebResourceResponse
           import android.webkit.WebView
@@ -57,6 +58,7 @@ jobs:
               private val mainHandler = Handler(Looper.getMainLooper())
               private var hiddenWebView: WebView? = null
               private var pendingTimeout: Runnable? = null
+              private var fallbackUrl: String? = null
 
               private val mobileUserAgent =
                   "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -98,6 +100,7 @@ jobs:
               private fun cleanupHiddenWebView() {
                   pendingTimeout?.let { mainHandler.removeCallbacks(it) }
                   pendingTimeout = null
+                  fallbackUrl = null
                   hiddenWebView?.let { wv ->
                       try {
                           wv.stopLoading()
@@ -114,7 +117,7 @@ jobs:
                   return try {
                       val uri = Uri.parse(rawUrl)
                       val builder = uri.buildUpon().clearQuery()
-                      val skipKeys = setOf("range", "rn", "rbuf", "ump", "srfvp")
+                      val skipKeys = setOf("range", "rn", "rbuf")
                       for (name in uri.queryParameterNames) {
                           if (name !in skipKeys) {
                               val value = uri.getQueryParameter(name)
@@ -133,9 +136,19 @@ jobs:
                   cleanupHiddenWebView()
                   val replied = AtomicBoolean(false)
 
+                  fun deliverSuccess(url: String) {
+                      if (replied.compareAndSet(false, true)) {
+                          mainHandler.post {
+                              cleanupHiddenWebView()
+                              result.success(url)
+                          }
+                      }
+                  }
+
                   val wv = WebView(this).apply {
-                      alpha = 0f
-                      layoutParams = FrameLayout.LayoutParams(1, 1)
+                      alpha = 0.01f
+                      translationX = -5000f
+                      layoutParams = FrameLayout.LayoutParams(dp(360), dp(200))
                       settings.javaScriptEnabled = true
                       settings.domStorageEnabled = true
                       settings.mediaPlaybackRequiresUserGesture = false
@@ -146,22 +159,85 @@ jobs:
                   cm.setAcceptCookie(true)
                   cm.setAcceptThirdPartyCookies(wv, true)
 
+                  wv.addJavascriptInterface(object {
+                      @JavascriptInterface
+                      fun onUrlFound(url: String) {
+                          if (url.startsWith("http")) {
+                              deliverSuccess(url)
+                          }
+                      }
+                  }, "BatoBridge")
+
                   wv.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          super.onPageFinished(view, url)
+                          val js = """
+                              (function() {
+                                function tryExtract() {
+                                  try {
+                                    var pr = window.ytInitialPlayerResponse;
+                                    if (pr && pr.streamingData) {
+                                      var af = pr.streamingData.adaptiveFormats || [];
+                                      for (var i = 0; i < af.length; i++) {
+                                        if (af[i].url && af[i].mimeType && af[i].mimeType.indexOf('audio/mp4') === 0) {
+                                          BatoBridge.onUrlFound(af[i].url);
+                                          return true;
+                                        }
+                                      }
+                                      for (var i = 0; i < af.length; i++) {
+                                        if (af[i].url && af[i].mimeType && af[i].mimeType.indexOf('audio/') === 0) {
+                                          BatoBridge.onUrlFound(af[i].url);
+                                          return true;
+                                        }
+                                      }
+                                      var fm = pr.streamingData.formats || [];
+                                      for (var i = 0; i < fm.length; i++) {
+                                        if (fm[i].url) {
+                                          BatoBridge.onUrlFound(fm[i].url);
+                                          return true;
+                                        }
+                                      }
+                                    }
+                                  } catch(e) {}
+                                  try {
+                                    var v = document.querySelector('video');
+                                    if (v) { v.muted = true; v.play().catch(function(){}); }
+                                    var btn = document.querySelector('.ytp-large-play-button, button[aria-label*="Oynat"], button[aria-label*="Play"]');
+                                    if (btn) btn.click();
+                                  } catch(e) {}
+                                  return false;
+                                }
+                                if (!tryExtract()) {
+                                  var count = 0;
+                                  var timer = setInterval(function() {
+                                    count++;
+                                    if (tryExtract() || count > 15) clearInterval(timer);
+                                  }, 600);
+                                }
+                              })();
+                          """.trimIndent()
+                          view?.evaluateJavascript(js, null)
+                      }
+
                       override fun shouldInterceptRequest(
                           view: WebView?,
                           request: WebResourceRequest?
                       ): WebResourceResponse? {
                           val url = request?.url?.toString() ?: return null
-                          val isAudio = url.contains("googlevideo.com/videoplayback") &&
-                              (url.contains("mime=audio") || url.contains("mime%3Daudio"))
-                          val isAd = url.contains("oad=") || url.contains("adformat=")
-
-                          if (isAudio && !isAd) {
-                              if (replied.compareAndSet(false, true)) {
-                                  val cleanUrl = cleanStreamUrl(url)
-                                  mainHandler.post {
-                                      cleanupHiddenWebView()
-                                      result.success(cleanUrl)
+                          if (url.contains("googlevideo.com/videoplayback")) {
+                              val isAd = url.contains("oad=") || url.contains("adformat=")
+                              val isUmp = url.contains("ump=1")
+                              if (!isAd && !isUmp) {
+                                  val isAudio = url.contains("mime=audio") ||
+                                      url.contains("mime%3Daudio") ||
+                                      url.contains("itag=140") ||
+                                      url.contains("itag=251") ||
+                                      url.contains("itag=250") ||
+                                      url.contains("itag=249")
+                                  if (isAudio) {
+                                      deliverSuccess(cleanStreamUrl(url))
+                                  } else if (fallbackUrl == null) {
+                                      fallbackUrl = cleanStreamUrl(url)
                                   }
                               }
                           }
@@ -174,7 +250,10 @@ jobs:
                   hiddenWebView = wv
 
                   val timeout = Runnable {
-                      if (replied.compareAndSet(false, true)) {
+                      val fb = fallbackUrl
+                      if (fb != null) {
+                          deliverSuccess(fb)
+                      } else if (replied.compareAndSet(false, true)) {
                           cleanupHiddenWebView()
                           result.error(
                               "TIMEOUT",
@@ -184,7 +263,7 @@ jobs:
                       }
                   }
                   pendingTimeout = timeout
-                  mainHandler.postDelayed(timeout, 15000)
+                  mainHandler.postDelayed(timeout, 12000)
 
                   wv.loadUrl("https://m.youtube.com/watch?v=$videoId")
               }
