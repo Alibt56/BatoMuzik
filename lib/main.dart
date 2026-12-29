@@ -2,20 +2,13 @@ import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:just_audio/just_audio.dart';
-import 'package:just_audio_background/just_audio_background.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
-Future<void> main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  await JustAudioBackground.init(
-    androidNotificationChannelId: 'com.ali.ytm_player.channel.audio',
-    androidNotificationChannelName: 'BatoMuzik Oynatma',
-    androidNotificationOngoing: true,
-  );
   runApp(const MusicApp());
 }
 
@@ -101,10 +94,9 @@ class MainShell extends StatefulWidget {
 }
 
 class _MainShellState extends State<MainShell> {
-  static const MethodChannel _ytdlpChannel = MethodChannel('com.ali.ytm_player/ytdlp');
+  static const MethodChannel _playerChannel = MethodChannel('com.ali.ytm_player/ytdlp');
 
   final YoutubeExplode _yt = YoutubeExplode();
-  final AudioPlayer _player = AudioPlayer();
   final SpeechToText _speech = SpeechToText();
   final TextEditingController _searchCtrl = TextEditingController();
   final Random _rng = Random();
@@ -113,9 +105,14 @@ class _MainShellState extends State<MainShell> {
   bool _isSearching = false;
   bool _isListening = false;
   bool _isLoadingAudio = false;
+  bool _isPlaying = false;
   bool _isShuffle = false;
   bool _isRepeatOne = false;
   bool _hasCookies = false;
+
+  int _positionSec = 0;
+  int _durationSec = 0;
+  StateSetter? _modalSetter;
 
   List<Song> _searchResults = [];
   List<String> _searchHistory = [];
@@ -135,22 +132,38 @@ class _MainShellState extends State<MainShell> {
     super.initState();
     _loadData();
     _checkCookies();
-    _player.playerStateStream.listen((state) {
-      if (state.processingState == ProcessingState.completed) {
-        if (_isRepeatOne) {
-          _player.seek(Duration.zero);
-          _player.play();
-        } else {
-          _playNext();
+    _playerChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onPlayerState' && call.arguments is Map) {
+        final args = call.arguments as Map;
+        final playing = args['playing'] == true;
+        final pos = (args['position'] as num?)?.toInt() ?? 0;
+        final dur = (args['duration'] as num?)?.toInt() ?? 0;
+        final ended = args['ended'] == true;
+
+        if (mounted) {
+          setState(() {
+            _isPlaying = playing;
+            _positionSec = pos;
+            if (dur > 0) _durationSec = dur;
+            if (playing) _isLoadingAudio = false;
+          });
+          _modalSetter?.call(() {});
+        }
+
+        if (ended) {
+          if (_isRepeatOne) {
+            _seekTo(0);
+            _resume();
+          } else {
+            _playNext();
+          }
         }
       }
-      if (mounted) setState(() {});
     });
   }
 
   @override
   void dispose() {
-    _player.dispose();
     _yt.close();
     _searchCtrl.dispose();
     super.dispose();
@@ -158,20 +171,20 @@ class _MainShellState extends State<MainShell> {
 
   Future<void> _checkCookies() async {
     try {
-      final has = await _ytdlpChannel.invokeMethod<bool>('hasCookies') ?? false;
+      final has = await _playerChannel.invokeMethod<bool>('hasCookies') ?? false;
       if (mounted) setState(() => _hasCookies = has);
     } catch (_) {}
   }
 
   Future<void> _openYouTubeLogin() async {
     try {
-      final ok = await _ytdlpChannel.invokeMethod<bool>('loginYouTube') ?? false;
+      final ok = await _playerChannel.invokeMethod<bool>('loginYouTube') ?? false;
       await _checkCookies();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              ok ? 'YouTube oturumu kaydedildi! Artık şarkıları açabilirsin.' : 'Giriş kaydedilemedi.',
+              ok ? 'YouTube oturumu kaydedildi!' : 'Giriş kaydedilemedi.',
             ),
           ),
         );
@@ -297,77 +310,55 @@ class _MainShellState extends State<MainShell> {
 
   Future<void> _playQueue(List<Song> songs, int index) async {
     if (index < 0 || index >= songs.length) return;
+    final song = songs[index];
+
     setState(() {
       _queue = List.from(songs);
       _queueIndex = index;
       _isLoadingAudio = true;
+      _isPlaying = false;
+      _positionSec = 0;
+      _durationSec = song.durationSec;
     });
+    _modalSetter?.call(() {});
 
-    final song = _queue[_queueIndex];
     _recentSongs.removeWhere((s) => s.id == song.id);
     _recentSongs.insert(0, song);
     if (_recentSongs.length > 20) _recentSongs = _recentSongs.sublist(0, 20);
     _saveData();
 
     try {
-      final dynamic res = await _ytdlpChannel.invokeMethod(
-        'getAudioUrl',
-        {'videoId': song.id},
-      );
-
-      String? audioUrl;
-      Map<String, String>? headers;
-
-      if (res is Map) {
-        audioUrl = res['url']?.toString();
-        if (res['headers'] is Map) {
-          headers = Map<String, String>.from(
-            (res['headers'] as Map).map((k, v) => MapEntry(k.toString(), v.toString())),
-          );
-        }
-      } else if (res is String) {
-        audioUrl = res;
-      }
-
-      if (audioUrl == null || audioUrl.isEmpty) {
-        throw Exception('Ses adresi alınamadı');
-      }
-
-      final source = AudioSource.uri(
-        Uri.parse(audioUrl),
-        headers: headers,
-        tag: MediaItem(
-          id: song.id,
-          title: song.title,
-          artist: song.artist,
-          artUri: Uri.parse(song.thumb),
-        ),
-      );
-      await _player.setAudioSource(source);
-      await _player.play();
+      await _playerChannel.invokeMethod('playVideo', {
+        'videoId': song.id,
+        'title': song.title,
+        'artist': song.artist,
+      });
     } catch (e) {
       if (mounted) {
-        final msg = e.toString();
-        final isBotError = msg.contains('Sign in') || msg.contains('bot');
+        setState(() => _isLoadingAudio = false);
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              isBotError
-                  ? 'YouTube bot doğrulaması istedi. Tek sefer giriş yapman yeterli.'
-                  : 'Hata: $msg',
-            ),
-            duration: const Duration(seconds: 7),
-            action: SnackBarAction(
-              label: 'Giriş Yap',
-              textColor: const Color(0xFFFF0033),
-              onPressed: _openYouTubeLogin,
-            ),
-          ),
+          SnackBar(content: Text('Hata: $e')),
         );
       }
-    } finally {
-      if (mounted) setState(() => _isLoadingAudio = false);
     }
+  }
+
+  Future<void> _pause() async {
+    await _playerChannel.invokeMethod('pause');
+    if (mounted) setState(() => _isPlaying = false);
+    _modalSetter?.call(() {});
+  }
+
+  Future<void> _resume() async {
+    await _playerChannel.invokeMethod('resume');
+    if (mounted) setState(() => _isPlaying = true);
+    _modalSetter?.call(() {});
+  }
+
+  Future<void> _seekTo(int seconds) async {
+    await _playerChannel.invokeMethod('seekTo', {'seconds': seconds});
+    if (mounted) setState(() => _positionSec = seconds);
+    _modalSetter?.call(() {});
   }
 
   void _playNext() {
@@ -561,7 +552,9 @@ class _MainShellState extends State<MainShell> {
       backgroundColor: const Color(0xFF140709),
       builder: (_) => StatefulBuilder(
         builder: (context, setModalState) {
+          _modalSetter = setModalState;
           final song = _currentSong!;
+          final maxSec = _durationSec > 0 ? _durationSec.toDouble() : 1.0;
           return SafeArea(
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
@@ -643,31 +636,21 @@ class _MainShellState extends State<MainShell> {
                     ),
                   ),
                   const SizedBox(height: 20),
-                  StreamBuilder<Duration>(
-                    stream: _player.positionStream,
-                    builder: (_, snap) {
-                      final pos = snap.data ?? Duration.zero;
-                      final dur = _player.duration ?? Duration(seconds: song.durationSec);
-                      final maxSec = dur.inSeconds > 0 ? dur.inSeconds.toDouble() : 1.0;
-                      return Column(
-                        children: [
-                          Slider(
-                            value: pos.inSeconds.clamp(0, maxSec.toInt()).toDouble(),
-                            max: maxSec,
-                            activeColor: Colors.white,
-                            inactiveColor: Colors.white24,
-                            onChanged: (v) => _player.seek(Duration(seconds: v.toInt())),
-                          ),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text(_fmt(pos), style: const TextStyle(fontSize: 12, color: Colors.white70)),
-                              Text(_fmt(dur), style: const TextStyle(fontSize: 12, color: Colors.white70)),
-                            ],
-                          ),
-                        ],
-                      );
-                    },
+                  Slider(
+                    value: _positionSec.clamp(0, maxSec.toInt()).toDouble(),
+                    max: maxSec,
+                    activeColor: Colors.white,
+                    inactiveColor: Colors.white24,
+                    onChanged: (v) => _seekTo(v.toInt()),
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(_fmt(Duration(seconds: _positionSec)),
+                          style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                      Text(_fmt(Duration(seconds: _durationSec)),
+                          style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                    ],
                   ),
                   const SizedBox(height: 12),
                   Row(
@@ -687,23 +670,23 @@ class _MainShellState extends State<MainShell> {
                           setModalState(() {});
                         },
                       ),
-                      StreamBuilder<PlayerState>(
-                        stream: _player.playerStateStream,
-                        builder: (_, snap) {
-                          final playing = snap.data?.playing ?? false;
-                          return CircleAvatar(
-                            radius: 34,
-                            backgroundColor: Colors.white,
-                            child: IconButton(
-                              icon: Icon(
-                                playing ? Icons.pause : Icons.play_arrow,
-                                color: Colors.black,
-                                size: 36,
+                      CircleAvatar(
+                        radius: 34,
+                        backgroundColor: Colors.white,
+                        child: _isLoadingAudio
+                            ? const SizedBox(
+                                width: 26,
+                                height: 26,
+                                child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.black),
+                              )
+                            : IconButton(
+                                icon: Icon(
+                                  _isPlaying ? Icons.pause : Icons.play_arrow,
+                                  color: Colors.black,
+                                  size: 36,
+                                ),
+                                onPressed: () => _isPlaying ? _pause() : _resume(),
                               ),
-                              onPressed: () => playing ? _player.pause() : _player.play(),
-                            ),
-                          );
-                        },
                       ),
                       IconButton(
                         icon: const Icon(Icons.skip_next, size: 40),
@@ -731,7 +714,7 @@ class _MainShellState extends State<MainShell> {
           );
         },
       ),
-    );
+    ).whenComplete(() => _modalSetter = null);
   }
 
   String _fmt(Duration d) {
@@ -1126,15 +1109,9 @@ class _MainShellState extends State<MainShell> {
                 child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
               )
             else
-              StreamBuilder<PlayerState>(
-                stream: _player.playerStateStream,
-                builder: (_, snap) {
-                  final playing = snap.data?.playing ?? false;
-                  return IconButton(
-                    icon: Icon(playing ? Icons.pause : Icons.play_arrow, size: 30),
-                    onPressed: () => playing ? _player.pause() : _player.play(),
-                  );
-                },
+              IconButton(
+                icon: Icon(_isPlaying ? Icons.pause : Icons.play_arrow, size: 30),
+                onPressed: () => _isPlaying ? _pause() : _resume(),
               ),
           ],
         ),
