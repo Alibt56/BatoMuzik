@@ -310,10 +310,24 @@ class _MainShellState extends State<MainShell> {
     _saveData();
 
     try {
-      final String? audioUrl = await _ytdlpChannel.invokeMethod<String>(
+      final dynamic res = await _ytdlpChannel.invokeMethod(
         'getAudioUrl',
         {'videoId': song.id},
       );
+
+      String? audioUrl;
+      Map<String, String>? headers;
+
+      if (res is Map) {
+        audioUrl = res['url']?.toString();
+        if (res['headers'] is Map) {
+          headers = Map<String, String>.from(
+            (res['headers'] as Map).map((k, v) => MapEntry(k.toString(), v.toString())),
+          );
+        }
+      } else if (res is String) {
+        audioUrl = res;
+      }
 
       if (audioUrl == null || audioUrl.isEmpty) {
         throw Exception('Ses adresi alınamadı');
@@ -321,6 +335,7 @@ class _MainShellState extends State<MainShell> {
 
       final source = AudioSource.uri(
         Uri.parse(audioUrl),
+        headers: headers,
         tag: MediaItem(
           id: song.id,
           title: song.title,
