@@ -28,7 +28,7 @@ jobs:
           mv pubspec.yaml.bak pubspec.yaml
           mv lib/main.dart.bak lib/main.dart
 
-          # MainActivity.kt dosyasini yt-dlp + AudioServiceActivity ile olustur
+          # MainActivity.kt dosyasini cokmeye karsi korumali yt-dlp + AudioServiceActivity ile olustur
           MAIN_KT=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
           cat << 'EOF' > "$MAIN_KT"
           package com.ali.ytm_player
@@ -45,6 +45,7 @@ jobs:
               private val executor = Executors.newSingleThreadExecutor()
               @Volatile private var isInitialized = false
               @Volatile private var isUpdated = false
+              @Volatile private var initError: String? = null
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
@@ -64,9 +65,15 @@ jobs:
                               executor.execute {
                                   try {
                                       ensureInitialized()
+                                      if (!isInitialized) {
+                                          runOnUiThread {
+                                              result.error("INIT_ERR", initError ?: "Motor baslatilamadi", null)
+                                          }
+                                          return@execute
+                                      }
                                       val url = extractUrl(videoId)
                                       runOnUiThread { result.success(url) }
-                                  } catch (e: Exception) {
+                                  } catch (e: Throwable) {
                                       try {
                                           if (!isUpdated) {
                                               YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
@@ -74,7 +81,7 @@ jobs:
                                           }
                                           val retryUrl = extractUrl(videoId)
                                           runOnUiThread { result.success(retryUrl) }
-                                      } catch (e2: Exception) {
+                                      } catch (e2: Throwable) {
                                           runOnUiThread {
                                               result.error("YTDLP_ERR", e2.message ?: e2.toString(), null)
                                           }
@@ -89,12 +96,17 @@ jobs:
 
               private fun ensureInitialized() {
                   if (!isInitialized) {
-                      YoutubeDL.getInstance().init(applicationContext)
-                      isInitialized = true
                       try {
-                          YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
-                          isUpdated = true
-                      } catch (_: Exception) {
+                          YoutubeDL.getInstance().init(applicationContext)
+                          isInitialized = true
+                          initError = null
+                          try {
+                              YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
+                              isUpdated = true
+                          } catch (_: Throwable) {
+                          }
+                      } catch (t: Throwable) {
+                          initError = t.message ?: t.toString()
                       }
                   }
               }
@@ -117,7 +129,7 @@ jobs:
           }
           EOF
 
-          # Gradle ayarlarini guncelle (minSdk 24, useLegacyPackaging, yt-dlp kutuphanesi)
+          # Gradle ayarlarini guncelle (minSdk 24, R8 kapali, useLegacyPackaging, yt-dlp)
           python3 - << 'EOF'
           import os
 
@@ -136,6 +148,10 @@ jobs:
 
               defaultConfig {"""
               text = text.replace("defaultConfig {", pkg_block, 1)
+              text = text.replace(
+                  "signingConfig = signingConfigs.getByName(\"debug\")",
+                  "signingConfig = signingConfigs.getByName(\"debug\")\n            isMinifyEnabled = false\n            isShrinkResources = false"
+              )
               text += '\n\ndependencies {\n    implementation("io.github.junkfood02.youtubedl-android:library:0.17.2")\n}\n'
               with open(kts_path, "w", encoding="utf-8") as f:
                   f.write(text)
@@ -152,6 +168,10 @@ jobs:
 
               defaultConfig {"""
               text = text.replace("defaultConfig {", pkg_block, 1)
+              text = text.replace(
+                  "signingConfig = signingConfigs.debug",
+                  "signingConfig = signingConfigs.debug\n            minifyEnabled false\n            shrinkResources false"
+              )
               text += '\n\ndependencies {\n    implementation "io.github.junkfood02.youtubedl-android:library:0.17.2"\n}\n'
               with open(groovy_path, "w", encoding="utf-8") as f:
                   f.write(text)
