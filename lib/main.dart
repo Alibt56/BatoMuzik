@@ -115,6 +115,7 @@ class _MainShellState extends State<MainShell> {
   bool _isLoadingAudio = false;
   bool _isShuffle = false;
   bool _isRepeatOne = false;
+  bool _hasCookies = false;
 
   List<Song> _searchResults = [];
   List<String> _searchHistory = [];
@@ -133,6 +134,7 @@ class _MainShellState extends State<MainShell> {
   void initState() {
     super.initState();
     _loadData();
+    _checkCookies();
     _player.playerStateStream.listen((state) {
       if (state.processingState == ProcessingState.completed) {
         if (_isRepeatOne) {
@@ -152,6 +154,35 @@ class _MainShellState extends State<MainShell> {
     _yt.close();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _checkCookies() async {
+    try {
+      final has = await _ytdlpChannel.invokeMethod<bool>('hasCookies') ?? false;
+      if (mounted) setState(() => _hasCookies = has);
+    } catch (_) {}
+  }
+
+  Future<void> _openYouTubeLogin() async {
+    try {
+      final ok = await _ytdlpChannel.invokeMethod<bool>('loginYouTube') ?? false;
+      await _checkCookies();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              ok ? 'YouTube oturumu kaydedildi! Artık şarkıları açabilirsin.' : 'Giriş kaydedilemedi.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Giriş hatası: $e')),
+        );
+      }
+    }
   }
 
   Future<void> _loadData() async {
@@ -301,10 +332,21 @@ class _MainShellState extends State<MainShell> {
       await _player.play();
     } catch (e) {
       if (mounted) {
+        final msg = e.toString();
+        final isBotError = msg.contains('Sign in') || msg.contains('bot');
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Hata: $e'),
-            duration: const Duration(seconds: 6),
+            content: Text(
+              isBotError
+                  ? 'YouTube bot doğrulaması istedi. Tek sefer giriş yapman yeterli.'
+                  : 'Hata: $msg',
+            ),
+            duration: const Duration(seconds: 7),
+            action: SnackBarAction(
+              label: 'Giriş Yap',
+              textColor: const Color(0xFFFF0033),
+              onPressed: _openYouTubeLogin,
+            ),
           ),
         );
       }
@@ -735,14 +777,30 @@ class _MainShellState extends State<MainShell> {
         padding: const EdgeInsets.all(16),
         children: [
           Row(
-            children: const [
-              CircleAvatar(
+            children: [
+              const CircleAvatar(
                 radius: 14,
                 backgroundColor: Color(0xFFFF0033),
                 child: Icon(Icons.play_arrow, color: Colors.white, size: 18),
               ),
-              SizedBox(width: 10),
-              Text('BatoMuzik', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+              const SizedBox(width: 10),
+              const Text('BatoMuzik', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: _openYouTubeLogin,
+                icon: Icon(
+                  _hasCookies ? Icons.verified_user : Icons.login,
+                  size: 18,
+                  color: _hasCookies ? Colors.greenAccent : const Color(0xFFFF0033),
+                ),
+                label: Text(
+                  _hasCookies ? 'Oturum Açık' : 'Giriş Yap',
+                  style: TextStyle(
+                    color: _hasCookies ? Colors.greenAccent : Colors.white,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 16),
