@@ -28,7 +28,7 @@ jobs:
           mv pubspec.yaml.bak pubspec.yaml
           mv lib/main.dart.bak lib/main.dart
 
-          # MainActivity.kt dosyasini yt-dlp + WebView Cookie Girisi ile olustur
+          # MainActivity.kt dosyasini yt-dlp + ust barli WebView Cookie Girisi ile olustur
           MAIN_KT=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
           cat << 'EOF' > "$MAIN_KT"
           package com.ali.ytm_player
@@ -57,6 +57,8 @@ jobs:
               @Volatile private var initError: String? = null
 
               private fun getCookieFile(): File = File(filesDir, "yt_cookies.txt")
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
@@ -116,10 +118,36 @@ jobs:
 
               private fun showYouTubeLoginDialog(result: MethodChannel.Result) {
                   var replied = false
-                  val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+                  val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar)
                   val layout = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       setBackgroundColor(Color.BLACK)
+                      fitsSystemWindows = true
+                  }
+
+                  val topBar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setBackgroundColor(Color.parseColor("#181818"))
+                      setPadding(dp(10), dp(36), dp(10), dp(10))
+                  }
+
+                  val btnClose = Button(this).apply {
+                      text = "Kapat"
+                      setBackgroundColor(Color.parseColor("#333333"))
+                      setTextColor(Color.WHITE)
+                      layoutParams = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          dp(46)
+                      ).apply {
+                          rightMargin = dp(8)
+                      }
+                      setOnClickListener {
+                          dialog.dismiss()
+                          if (!replied) {
+                              replied = true
+                              result.success(false)
+                          }
+                      }
                   }
 
                   val webView = WebView(this).apply {
@@ -143,6 +171,11 @@ jobs:
                       text = "Girişi Tamamla ve Kaydet"
                       setBackgroundColor(Color.parseColor("#FF0033"))
                       setTextColor(Color.WHITE)
+                      layoutParams = LinearLayout.LayoutParams(
+                          0,
+                          dp(46),
+                          1f
+                      )
                       setOnClickListener {
                           cm.flush()
                           val saved = saveCookiesToFile()
@@ -161,9 +194,17 @@ jobs:
                       }
                   }
 
+                  topBar.addView(btnClose)
+                  topBar.addView(btnSave)
+                  layout.addView(topBar)
                   layout.addView(webView)
-                  layout.addView(btnSave)
-                  dialog.setContentView(layout)
+                  dialog.setContentView(
+                      layout,
+                      ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      )
+                  )
                   dialog.show()
 
                   webView.loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&continue=https://m.youtube.com/")
