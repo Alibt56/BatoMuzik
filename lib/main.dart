@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -93,12 +93,6 @@ class UserPlaylist {
       );
 }
 
-class _ResolvedStream {
-  final Uri url;
-  final Map<String, String>? headers;
-  _ResolvedStream(this.url, [this.headers]);
-}
-
 class MainShell extends StatefulWidget {
   const MainShell({super.key});
 
@@ -107,6 +101,8 @@ class MainShell extends StatefulWidget {
 }
 
 class _MainShellState extends State<MainShell> {
+  static const MethodChannel _ytdlpChannel = MethodChannel('com.ali.ytm_player/ytdlp');
+
   final YoutubeExplode _yt = YoutubeExplode();
   final AudioPlayer _player = AudioPlayer();
   final SpeechToText _speech = SpeechToText();
@@ -268,157 +264,6 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  Future<_ResolvedStream?> _fetchInnertube(
-    String videoId,
-    Map<String, dynamic> clientContext,
-    String userAgent,
-  ) async {
-    final res = await http
-        .post(
-          Uri.parse('https://www.youtube.com/youtubei/v1/player?prettyPrint=false'),
-          headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': userAgent,
-          },
-          body: jsonEncode({
-            'videoId': videoId,
-            'context': {'client': clientContext},
-            'contentCheckOk': true,
-            'racyCheckOk': true,
-          }),
-        )
-        .timeout(const Duration(seconds: 7));
-
-    if (res.statusCode != 200) return null;
-    final data = jsonDecode(res.body);
-    final streaming = data['streamingData'];
-    if (streaming == null) return null;
-
-    final adaptive = (streaming['adaptiveFormats'] as List?) ?? [];
-    final formats = (streaming['formats'] as List?) ?? [];
-
-    // Once MP4/M4A ses akisi ara
-    final mp4Audios = adaptive.where((f) {
-      final mime = (f['mimeType'] ?? '').toString();
-      final url = f['url']?.toString() ?? '';
-      return mime.startsWith('audio/mp4') && url.isNotEmpty;
-    }).toList();
-
-    if (mp4Audios.isNotEmpty) {
-      mp4Audios.sort((a, b) => ((b['bitrate'] ?? 0) as int).compareTo((a['bitrate'] ?? 0) as int));
-      return _ResolvedStream(
-        Uri.parse(mp4Audios.first['url'].toString()),
-        {'User-Agent': userAgent},
-      );
-    }
-
-    // Herhangi bir dogrudan ses akisi
-    final anyAudios = adaptive.where((f) {
-      final mime = (f['mimeType'] ?? '').toString();
-      final url = f['url']?.toString() ?? '';
-      return mime.startsWith('audio/') && url.isNotEmpty;
-    }).toList();
-
-    if (anyAudios.isNotEmpty) {
-      anyAudios.sort((a, b) => ((b['bitrate'] ?? 0) as int).compareTo((a['bitrate'] ?? 0) as int));
-      return _ResolvedStream(
-        Uri.parse(anyAudios.first['url'].toString()),
-        {'User-Agent': userAgent},
-      );
-    }
-
-    // Yedek: muxed akis
-    for (final f in formats) {
-      final url = f['url']?.toString() ?? '';
-      if (url.isNotEmpty) {
-        return _ResolvedStream(Uri.parse(url), {'User-Agent': userAgent});
-      }
-    }
-
-    return null;
-  }
-
-  Future<_ResolvedStream> _resolvePlayableUrl(String videoId) async {
-    final errors = <String>[];
-
-    // 1. Yontem: Dogrudan YouTube Innertube API (Guncel istemciler)
-    final innertubeClients = [
-      {
-        'name': 'ANDROID_VR',
-        'ua': 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
-        'ctx': {
-          'clientName': 'ANDROID_VR',
-          'clientVersion': '1.60.19',
-          'deviceMake': 'Oculus',
-          'deviceModel': 'Quest 3',
-          'androidSdkVersion': 32,
-          'osName': 'Android',
-          'osVersion': '12L',
-          'hl': 'tr',
-          'gl': 'TR',
-        },
-      },
-      {
-        'name': 'IOS',
-        'ua': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-        'ctx': {
-          'clientName': 'IOS',
-          'clientVersion': '20.10.4',
-          'deviceMake': 'Apple',
-          'deviceModel': 'iPhone16,2',
-          'osName': 'iPhone',
-          'osVersion': '18.3.2.22D82',
-          'hl': 'tr',
-          'gl': 'TR',
-        },
-      },
-      {
-        'name': 'ANDROID_MUSIC',
-        'ua': 'com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14) gzip',
-        'ctx': {
-          'clientName': 'ANDROID_MUSIC',
-          'clientVersion': '7.27.52',
-          'androidSdkVersion': 34,
-          'osName': 'Android',
-          'osVersion': '14',
-          'hl': 'tr',
-          'gl': 'TR',
-        },
-      },
-    ];
-
-    for (final c in innertubeClients) {
-      try {
-        final stream = await _fetchInnertube(
-          videoId,
-          c['ctx'] as Map<String, dynamic>,
-          c['ua'] as String,
-        );
-        if (stream != null) return stream;
-        errors.add('${c['name']}: akış yok');
-      } catch (e) {
-        errors.add('${c['name']}: $e');
-      }
-    }
-
-    // 2. Yontem: youtube_explode_dart yedek
-    try {
-      final manifest = await _yt.videos.streamsClient
-          .getManifest(videoId)
-          .timeout(const Duration(seconds: 6));
-      if (manifest.audioOnly.isNotEmpty) {
-        return _ResolvedStream(manifest.audioOnly.withHighestBitrate().url);
-      }
-      if (manifest.muxed.isNotEmpty) {
-        return _ResolvedStream(manifest.muxed.withHighestBitrate().url);
-      }
-    } catch (e) {
-      errors.add('YTExplode: $e');
-    }
-
-    throw Exception(errors.join(' | '));
-  }
-
   Future<void> _playQueue(List<Song> songs, int index) async {
     if (index < 0 || index >= songs.length) return;
     setState(() {
@@ -434,11 +279,17 @@ class _MainShellState extends State<MainShell> {
     _saveData();
 
     try {
-      final resolved = await _resolvePlayableUrl(song.id);
+      final String? audioUrl = await _ytdlpChannel.invokeMethod<String>(
+        'getAudioUrl',
+        {'videoId': song.id},
+      );
+
+      if (audioUrl == null || audioUrl.isEmpty) {
+        throw Exception('Ses adresi alınamadı');
+      }
 
       final source = AudioSource.uri(
-        resolved.url,
-        headers: resolved.headers,
+        Uri.parse(audioUrl),
         tag: MediaItem(
           id: song.id,
           title: song.title,
