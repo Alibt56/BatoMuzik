@@ -261,21 +261,31 @@ jobs:
               private fun extractUrlWithFallback(videoId: String): String {
                   val cookieFile = getCookieFile()
                   val hasCookies = cookieFile.exists() && cookieFile.length() > 30
-                  val clients = if (hasCookies) {
-                      listOf("tv_embedded", "mweb", "web", "android")
-                  } else {
-                      listOf("android_vr", "ios", "tv_embedded")
+
+                  // (clientName, useCookies)
+                  val attempts = mutableListOf<Pair<String?, Boolean>>()
+                  if (hasCookies) {
+                      attempts.add("tv" to true)
+                      attempts.add("web_safari" to true)
+                      attempts.add("mweb" to true)
+                      attempts.add(null to true)
                   }
+                  attempts.add("android_vr" to false)
+                  attempts.add("ios" to false)
+                  attempts.add("tv" to false)
+
                   var lastError = "Bilinmeyen hata"
 
-                  for (client in clients) {
+                  for ((client, useCookie) in attempts) {
                       try {
                           val request = YoutubeDLRequest("https://www.youtube.com/watch?v=$videoId")
-                          if (hasCookies) {
+                          if (useCookie && hasCookies) {
                               request.addOption("--cookies", cookieFile.absolutePath)
                           }
-                          request.addOption("--extractor-args", "youtube:player_client=$client")
-                          request.addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
+                          if (client != null) {
+                              request.addOption("--extractor-args", "youtube:player_client=$client")
+                          }
+                          request.addOption("-f", "ba/b")
                           request.addOption("--no-playlist")
                           request.addOption("--no-warnings")
                           request.addOption("-g")
@@ -287,9 +297,9 @@ jobs:
                           if (!url.isNullOrEmpty()) {
                               return url
                           }
-                          lastError = "$client: ${response.err}"
+                          lastError = "${client ?: "default"}: ${response.err}"
                       } catch (e: Throwable) {
-                          lastError = "$client: ${e.message ?: e.toString()}"
+                          lastError = "${client ?: "default"}: ${e.message ?: e.toString()}"
                       }
                   }
                   throw Exception(lastError)
