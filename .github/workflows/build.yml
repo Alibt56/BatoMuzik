@@ -20,7 +20,7 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Android projesini olustur ve yt-dlp motorunu ekle
+      - name: Android projesini olustur ve yt-dlp + YouTube Giris ekle
         run: |
           cp pubspec.yaml pubspec.yaml.bak
           cp lib/main.dart lib/main.dart.bak
@@ -28,16 +28,25 @@ jobs:
           mv pubspec.yaml.bak pubspec.yaml
           mv lib/main.dart.bak lib/main.dart
 
-          # MainActivity.kt dosyasini cokmeye ve bot kontrolune karsi korumali yt-dlp ile olustur
+          # MainActivity.kt dosyasini yt-dlp + WebView Cookie Girisi ile olustur
           MAIN_KT=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
           cat << 'EOF' > "$MAIN_KT"
           package com.ali.ytm_player
 
+          import android.app.Dialog
+          import android.graphics.Color
+          import android.view.ViewGroup
+          import android.webkit.CookieManager
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Button
+          import android.widget.LinearLayout
           import com.ryanheise.audioservice.AudioServiceActivity
           import com.yausername.youtubedl_android.YoutubeDL
           import com.yausername.youtubedl_android.YoutubeDLRequest
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
+          import java.io.File
           import java.util.concurrent.Executors
 
           class MainActivity : AudioServiceActivity() {
@@ -46,6 +55,8 @@ jobs:
               @Volatile private var isInitialized = false
               @Volatile private var isUpdated = false
               @Volatile private var initError: String? = null
+
+              private fun getCookieFile(): File = File(filesDir, "yt_cookies.txt")
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
@@ -56,6 +67,15 @@ jobs:
 
                   MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
                       when (call.method) {
+                          "hasCookies" -> {
+                              val f = getCookieFile()
+                              result.success(f.exists() && f.length() > 30)
+                          }
+                          "loginYouTube" -> {
+                              runOnUiThread {
+                                  showYouTubeLoginDialog(result)
+                              }
+                          }
                           "getAudioUrl" -> {
                               val videoId = call.argument<String>("videoId")
                               if (videoId.isNullOrEmpty()) {
@@ -94,6 +114,92 @@ jobs:
                   }
               }
 
+              private fun showYouTubeLoginDialog(result: MethodChannel.Result) {
+                  var replied = false
+                  val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.BLACK)
+                  }
+
+                  val webView = WebView(this).apply {
+                      layoutParams = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          0,
+                          1f
+                      )
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.userAgentString =
+                          "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"
+                      webViewClient = WebViewClient()
+                  }
+
+                  val cm = CookieManager.getInstance()
+                  cm.setAcceptCookie(true)
+                  cm.setAcceptThirdPartyCookies(webView, true)
+
+                  val btnSave = Button(this).apply {
+                      text = "Girişi Tamamla ve Kaydet"
+                      setBackgroundColor(Color.parseColor("#FF0033"))
+                      setTextColor(Color.WHITE)
+                      setOnClickListener {
+                          cm.flush()
+                          val saved = saveCookiesToFile()
+                          dialog.dismiss()
+                          if (!replied) {
+                              replied = true
+                              result.success(saved)
+                          }
+                      }
+                  }
+
+                  dialog.setOnCancelListener {
+                      if (!replied) {
+                          replied = true
+                          result.success(false)
+                      }
+                  }
+
+                  layout.addView(webView)
+                  layout.addView(btnSave)
+                  dialog.setContentView(layout)
+                  dialog.show()
+
+                  webView.loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&continue=https://m.youtube.com/")
+              }
+
+              private fun saveCookiesToFile(): Boolean {
+                  val cm = CookieManager.getInstance()
+                  val cookieMap = LinkedHashMap<String, String>()
+                  val urls = listOf("https://www.youtube.com", "https://m.youtube.com", "https://youtube.com")
+
+                  for (u in urls) {
+                      val raw = cm.getCookie(u) ?: continue
+                      for (part in raw.split(";")) {
+                          val trimmed = part.trim()
+                          val idx = trimmed.indexOf("=")
+                          if (idx > 0) {
+                              val key = trimmed.substring(0, idx).trim()
+                              val value = trimmed.substring(idx + 1).trim()
+                              if (key.isNotEmpty() && value.isNotEmpty()) {
+                                  cookieMap[key] = value
+                              }
+                          }
+                      }
+                  }
+
+                  if (cookieMap.isEmpty()) return false
+
+                  val sb = StringBuilder()
+                  sb.append("# Netscape HTTP Cookie File\n")
+                  for ((k, v) in cookieMap) {
+                      sb.append(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t$k\t$v\n")
+                  }
+                  getCookieFile().writeText(sb.toString())
+                  return true
+              }
+
               private fun ensureInitialized() {
                   if (!isInitialized) {
                       try {
@@ -112,12 +218,21 @@ jobs:
               }
 
               private fun extractUrlWithFallback(videoId: String): String {
-                  val clients = listOf("android_vr", "ios", "android", "tv_embedded")
+                  val cookieFile = getCookieFile()
+                  val hasCookies = cookieFile.exists() && cookieFile.length() > 30
+                  val clients = if (hasCookies) {
+                      listOf("tv_embedded", "mweb", "web", "android")
+                  } else {
+                      listOf("android_vr", "ios", "tv_embedded")
+                  }
                   var lastError = "Bilinmeyen hata"
 
                   for (client in clients) {
                       try {
                           val request = YoutubeDLRequest("https://www.youtube.com/watch?v=$videoId")
+                          if (hasCookies) {
+                              request.addOption("--cookies", cookieFile.absolutePath)
+                          }
                           request.addOption("--extractor-args", "youtube:player_client=$client")
                           request.addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
                           request.addOption("--no-playlist")
