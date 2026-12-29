@@ -20,7 +20,7 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Android projesini olustur ve yapilandir
+      - name: Android projesini olustur ve yt-dlp motorunu ekle
         run: |
           cp pubspec.yaml pubspec.yaml.bak
           cp lib/main.dart lib/main.dart.bak
@@ -28,18 +28,134 @@ jobs:
           mv pubspec.yaml.bak pubspec.yaml
           mv lib/main.dart.bak lib/main.dart
 
-          # MainActivity -> AudioServiceActivity (Arka planda calma icin zorunlu)
+          # MainActivity.kt dosyasini yt-dlp + AudioServiceActivity ile olustur
           MAIN_KT=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
-          sed -i 's/io.flutter.embedding.android.FlutterActivity/com.ryanheise.audioservice.AudioServiceActivity/g' "$MAIN_KT"
-          sed -i 's/: FlutterActivity()/: AudioServiceActivity()/g' "$MAIN_KT"
+          cat << 'EOF' > "$MAIN_KT"
+          package com.ali.ytm_player
 
-          # minSdk 23 yap (sesli arama ve arka plan servisi icin)
-          if [ -f android/app/build.gradle.kts ]; then
-            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/g' android/app/build.gradle.kts
-          elif [ -f android/app/build.gradle ]; then
-            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/g' android/app/build.gradle
-            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/g' android/app/build.gradle
-          fi
+          import com.ryanheise.audioservice.AudioServiceActivity
+          import com.yausername.youtubedl_android.YoutubeDL
+          import com.yausername.youtubedl_android.YoutubeDLRequest
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.util.concurrent.Executors
+
+          class MainActivity : AudioServiceActivity() {
+              private val CHANNEL = "com.ali.ytm_player/ytdlp"
+              private val executor = Executors.newSingleThreadExecutor()
+              @Volatile private var isInitialized = false
+              @Volatile private var isUpdated = false
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+
+                  executor.execute {
+                      ensureInitialized()
+                  }
+
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "getAudioUrl" -> {
+                              val videoId = call.argument<String>("videoId")
+                              if (videoId.isNullOrEmpty()) {
+                                  result.error("INVALID_ID", "Video ID bos", null)
+                                  return@setMethodCallHandler
+                              }
+                              executor.execute {
+                                  try {
+                                      ensureInitialized()
+                                      val url = extractUrl(videoId)
+                                      runOnUiThread { result.success(url) }
+                                  } catch (e: Exception) {
+                                      try {
+                                          if (!isUpdated) {
+                                              YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
+                                              isUpdated = true
+                                          }
+                                          val retryUrl = extractUrl(videoId)
+                                          runOnUiThread { result.success(retryUrl) }
+                                      } catch (e2: Exception) {
+                                          runOnUiThread {
+                                              result.error("YTDLP_ERR", e2.message ?: e2.toString(), null)
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
+              }
+
+              private fun ensureInitialized() {
+                  if (!isInitialized) {
+                      YoutubeDL.getInstance().init(applicationContext)
+                      isInitialized = true
+                      try {
+                          YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
+                          isUpdated = true
+                      } catch (_: Exception) {
+                      }
+                  }
+              }
+
+              private fun extractUrl(videoId: String): String {
+                  val request = YoutubeDLRequest("https://www.youtube.com/watch?v=$videoId")
+                  request.addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
+                  request.addOption("--no-playlist")
+                  request.addOption("-g")
+                  val response = YoutubeDL.getInstance().execute(request)
+                  val url = response.out
+                      .lineSequence()
+                      .map { it.trim() }
+                      .firstOrNull { it.startsWith("http://") || it.startsWith("https://") }
+                  if (url.isNullOrEmpty()) {
+                      throw Exception("Ses linki alinamadi: ${response.err}")
+                  }
+                  return url
+              }
+          }
+          EOF
+
+          # Gradle ayarlarini guncelle (minSdk 24, useLegacyPackaging, yt-dlp kutuphanesi)
+          python3 - << 'EOF'
+          import os
+
+          kts_path = "android/app/build.gradle.kts"
+          groovy_path = "android/app/build.gradle"
+
+          if os.path.exists(kts_path):
+              with open(kts_path, "r", encoding="utf-8") as f:
+                  text = f.read()
+              text = text.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
+              pkg_block = """    packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
+
+              defaultConfig {"""
+              text = text.replace("defaultConfig {", pkg_block, 1)
+              text += '\n\ndependencies {\n    implementation("io.github.junkfood02.youtubedl-android:library:0.17.2")\n}\n'
+              with open(kts_path, "w", encoding="utf-8") as f:
+                  f.write(text)
+          elif os.path.exists(groovy_path):
+              with open(groovy_path, "r", encoding="utf-8") as f:
+                  text = f.read()
+              text = text.replace("minSdk = flutter.minSdkVersion", "minSdk = 24")
+              text = text.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 24")
+              pkg_block = """    packagingOptions {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
+
+              defaultConfig {"""
+              text = text.replace("defaultConfig {", pkg_block, 1)
+              text += '\n\ndependencies {\n    implementation "io.github.junkfood02.youtubedl-android:library:0.17.2"\n}\n'
+              with open(groovy_path, "w", encoding="utf-8") as f:
+                  f.write(text)
+          EOF
 
           # BatoMuzik ikonunu kodla (SVG) olustur ve Android boyutlarina cevir
           sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin
@@ -57,33 +173,19 @@ jobs:
                 <stop offset="100%" stop-color="#8F0018"/>
               </radialGradient>
             </defs>
-
-            <!-- Siyah arka plan -->
             <rect width="1024" height="1024" fill="#0A0A0A"/>
-
-            <!-- Kirmizi dis parlama -->
             <circle cx="512" cy="445" r="415" fill="url(#glow)"/>
-
-            <!-- Ana kirmizi daire ve ince halkalar -->
             <circle cx="512" cy="445" r="295" fill="url(#redCircle)"/>
             <circle cx="512" cy="445" r="268" fill="none" stroke="#FF4D6A" stroke-width="5" stroke-opacity="0.35"/>
             <circle cx="512" cy="445" r="242" fill="none" stroke="#660011" stroke-width="4" stroke-opacity="0.45"/>
-
-            <!-- Beyaz B harfi govdesi -->
             <path d="M 405,365 L 405,295 L 515,295 C 605,295 625,348 615,392 C 608,422 585,438 560,445 C 590,453 618,476 622,516 C 626,570 595,598 515,598 L 405,598 L 405,528"
                   fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
-
-            <!-- Ortadaki beyaz oynat ucgeni -->
             <path d="M 466,378 L 578,445 L 466,512 Z"
                   fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linejoin="round"/>
-
-            <!-- Sol taraftaki ses dalgalari -->
             <path d="M 428,408 A 54,54 0 0,0 428,482"
                   fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round"/>
             <path d="M 392,384 A 86,86 0 0,0 392,506"
                   fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round"/>
-
-            <!-- Alt yazi -->
             <text x="512" y="875" text-anchor="middle" fill="#FFFFFF"
                   font-family="DejaVu Sans, Liberation Sans, sans-serif"
                   font-weight="bold" font-size="112" letter-spacing="2">BatoMuzik</text>
@@ -99,7 +201,7 @@ jobs:
           done
           rm -f icon.svg
 
-          # AndroidManifest.xml izinleri, uygulama adi ve arka plan servisi
+          # AndroidManifest.xml izinleri, extractNativeLibs ve arka plan servisi
           python3 - << 'EOF'
           path = "android/app/src/main/AndroidManifest.xml"
           with open(path, "r", encoding="utf-8") as f:
@@ -135,7 +237,7 @@ jobs:
                   </receiver>
           """
 
-          text = text.replace("<application", perms + "\n    <application", 1)
+          text = text.replace("<application", perms + '\n    <application android:extractNativeLibs="true" android:usesCleartextTraffic="true"', 1)
           text = text.replace("</application>", services + "\n    </application>", 1)
           text = text.replace('android:label="ytm_player"', 'android:label="BatoMuzik"')
 
@@ -146,7 +248,7 @@ jobs:
       - name: Paketleri yukle ve APK derle
         run: |
           flutter pub get
-          flutter build apk --release
+          flutter build apk --release --target-platform android-arm64
 
       - name: APK dosyasini yukle
         uses: actions/upload-artifact@v4
