@@ -20,7 +20,7 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Android projesini olustur ve dogrudan WebView oynaticiyi ekle
+      - name: Android projesini olustur ve hizli reklam engelli oynaticiyi ekle
         run: |
           cp pubspec.yaml pubspec.yaml.bak
           cp lib/main.dart lib/main.dart.bak
@@ -110,7 +110,7 @@ jobs:
           }
           EOF
 
-          # MainActivity.kt: Dogrudan WebView Muzik Oynatici + YouTube Giris
+          # MainActivity.kt: Reklam Engelli, On-Isinmali Hizli WebView Oynatici + Melodi Arama
           cat << 'EOF' > "$MAIN_KT"
           package com.ali.ytm_player
 
@@ -126,6 +126,8 @@ jobs:
           import android.webkit.CookieManager
           import android.webkit.JavascriptInterface
           import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebResourceResponse
           import android.webkit.WebView
           import android.webkit.WebViewClient
           import android.widget.Button
@@ -134,6 +136,7 @@ jobs:
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
+          import java.io.ByteArrayInputStream
 
           class BackgroundWebView(context: Context) : WebView(context) {
               override fun onWindowVisibilityChanged(visibility: Int) {
@@ -152,10 +155,36 @@ jobs:
               private val mobileUserAgent =
                   "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
+              private val adAndHeavyBlocks = listOf(
+                  "doubleclick.net",
+                  "googlesyndication.com",
+                  "googleadservices.com",
+                  "adservice.google",
+                  "pagead",
+                  "/api/stats/ads",
+                  "/ptracking",
+                  "/youtubei/v1/log_event",
+                  "play.google.com/log",
+                  "i.ytimg.com",
+                  "yt3.ggpht.com",
+                  ".woff2",
+                  ".woff"
+              )
+
               private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
+
+                  // Uygulama acilirken gizli oynaticiyi onceden hazirla (beklemeyi azaltir)
+                  mainHandler.postDelayed({
+                      try {
+                          val wv = ensurePlayerWebView()
+                          if (wv.url.isNullOrEmpty()) {
+                              wv.loadUrl("https://m.youtube.com")
+                          }
+                      } catch (_: Throwable) {}
+                  }, 800)
 
                   methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
                   methodChannel?.setMethodCallHandler { call, result ->
@@ -169,6 +198,18 @@ jobs:
                           }
                           "loginYouTube" -> {
                               runOnUiThread { showYouTubeLoginDialog(result) }
+                          }
+                          "openSongSearch" -> {
+                              runOnUiThread {
+                                  try {
+                                      val intent = Intent("com.google.android.googlequicksearchbox.MUSIC_SEARCH")
+                                      intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                      startActivity(intent)
+                                      result.success(true)
+                                  } catch (_: Throwable) {
+                                      result.success(false)
+                                  }
+                              }
                           }
                           "playVideo" -> {
                               val videoId = call.argument<String>("videoId") ?: ""
@@ -187,7 +228,7 @@ jobs:
                           "pause" -> {
                               runOnUiThread {
                                   playerWebView?.evaluateJavascript(
-                                      "var v = document.querySelector('video'); if(v) v.pause();",
+                                      "window.__batoUserPaused = true; var v = document.querySelector('video'); if(v) v.pause();",
                                       null
                                   )
                                   result.success(true)
@@ -196,7 +237,7 @@ jobs:
                           "resume" -> {
                               runOnUiThread {
                                   playerWebView?.evaluateJavascript(
-                                      "var v = document.querySelector('video'); if(v) { v.muted = false; v.play(); }",
+                                      "window.__batoUserPaused = false; var v = document.querySelector('video'); if(v) { v.muted = false; v.play(); }",
                                       null
                                   )
                                   result.success(true)
@@ -242,6 +283,7 @@ jobs:
                       settings.javaScriptEnabled = true
                       settings.domStorageEnabled = true
                       settings.mediaPlaybackRequiresUserGesture = false
+                      settings.loadsImagesAutomatically = false
                       settings.userAgentString = mobileUserAgent
                       webChromeClient = WebChromeClient()
                   }
@@ -268,19 +310,51 @@ jobs:
                   }, "BatoPlayer")
 
                   wv.webViewClient = object : WebViewClient() {
+                      override fun shouldInterceptRequest(
+                          view: WebView?,
+                          request: WebResourceRequest?
+                      ): WebResourceResponse? {
+                          val url = request?.url?.toString() ?: return null
+                          val lower = url.lowercase()
+                          val isAdUrl = lower.contains("oad=") ||
+                              lower.contains("adformat=") ||
+                              adAndHeavyBlocks.any { lower.contains(it) }
+
+                          if (isAdUrl) {
+                              return WebResourceResponse(
+                                  "text/plain",
+                                  "utf-8",
+                                  ByteArrayInputStream(ByteArray(0))
+                              )
+                          }
+                          return super.shouldInterceptRequest(view, request)
+                      }
+
                       override fun onPageFinished(view: WebView?, url: String?) {
                           super.onPageFinished(view, url)
+                          if (url == null || !url.contains("watch?v=")) return
                           val js = """
                               (function() {
+                                window.__batoUserPaused = false;
                                 if (window.__batoTimer) clearInterval(window.__batoTimer);
                                 var endedSent = false;
                                 window.__batoTimer = setInterval(function() {
                                   try {
+                                    var playerEl = document.querySelector('.html5-video-player');
+                                    var isAd = playerEl && (playerEl.classList.contains('ad-showing') || playerEl.classList.contains('ad-interrupting'));
                                     var skipBtn = document.querySelector('.ytp-ad-skip-button, .ytp-skip-ad-button, .ytp-ad-skip-button-modern');
                                     if (skipBtn) skipBtn.click();
 
                                     var v = document.querySelector('video');
                                     if (!v) return;
+
+                                    if (isAd) {
+                                      v.muted = true;
+                                      if (isFinite(v.duration) && v.duration > 0) {
+                                        v.currentTime = v.duration;
+                                      }
+                                      return;
+                                    }
 
                                     if (v.muted) v.muted = false;
                                     v.volume = 1.0;
@@ -292,7 +366,7 @@ jobs:
                                     var isPlaying = !v.paused && !v.ended && v.readyState > 2;
                                     var pos = isNaN(v.currentTime) ? 0 : v.currentTime;
                                     var dur = isNaN(v.duration) ? 0 : v.duration;
-                                    var isEnded = v.ended || (dur > 5 && pos >= dur - 0.5);
+                                    var isEnded = v.ended || (dur > 5 && pos >= dur - 0.8);
 
                                     if (isEnded && !endedSent) {
                                       endedSent = true;
@@ -302,7 +376,7 @@ jobs:
                                       BatoPlayer.onState(isPlaying, pos, dur, false);
                                     }
                                   } catch(e) {}
-                                }, 500);
+                                }, 400);
                               })();
                           """.trimIndent()
                           view?.evaluateJavascript(js, null)
@@ -486,6 +560,9 @@ jobs:
               <queries>
                   <intent>
                       <action android:name="android.speech.RecognitionService" />
+                  </intent>
+                  <intent>
+                      <action android:name="com.google.android.googlequicksearchbox.MUSIC_SEARCH" />
                   </intent>
               </queries>
           """
