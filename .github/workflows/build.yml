@@ -20,7 +20,7 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Android projesini olustur (Album Kapakli Bildirim + Hizli Oynatici + Indirme)
+      - name: Android projesini olustur (WebView Liste Aktarma + Album Kapagi + Indirme)
         run: |
           cp pubspec.yaml pubspec.yaml.bak
           cp lib/main.dart lib/main.dart.bak
@@ -259,7 +259,7 @@ jobs:
           }
           EOF
 
-          # MainActivity.kt: Hizli Reklam Engelli WebView Oynatici + Indirme + Album Kapagi
+          # MainActivity.kt: WebView Oynatici + Indirme + Oturumlu WebView Liste Aktarma
           cat << 'EOF' > "$MAIN_KT"
           package com.ali.ytm_player
 
@@ -313,6 +313,8 @@ jobs:
               private var playerWebView: BackgroundWebView? = null
               private var dlWebView: WebView? = null
               private var dlTimeout: Runnable? = null
+              private var plWebView: WebView? = null
+              private var plTimeout: Runnable? = null
 
               private val mobileUserAgent =
                   "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -383,6 +385,16 @@ jobs:
                                   } catch (_: Throwable) {
                                       result.success(false)
                                   }
+                              }
+                          }
+                          "importPlaylist" -> {
+                              val playlistId = call.argument<String>("playlistId") ?: ""
+                              if (playlistId.isEmpty()) {
+                                  result.error("INVALID_ID", "Liste ID boş", null)
+                                  return@setMethodCallHandler
+                              }
+                              runOnUiThread {
+                                  importPlaylistViaWebView(playlistId, result)
                               }
                           }
                           "updateNotification" -> {
@@ -461,6 +473,186 @@ jobs:
                           else -> result.notImplemented()
                       }
                   }
+              }
+
+              private fun cleanupPlWebView() {
+                  plTimeout?.let { mainHandler.removeCallbacks(it) }
+                  plTimeout = null
+                  plWebView?.let { wv ->
+                      try {
+                          wv.stopLoading()
+                          wv.loadUrl("about:blank")
+                          (wv.parent as? ViewGroup)?.removeView(wv)
+                          wv.destroy()
+                      } catch (_: Throwable) {}
+                  }
+                  plWebView = null
+              }
+
+              private fun importPlaylistViaWebView(playlistId: String, result: MethodChannel.Result) {
+                  cleanupPlWebView()
+                  val replied = AtomicBoolean(false)
+
+                  fun finishSuccess(jsonStr: String) {
+                      if (replied.compareAndSet(false, true)) {
+                          mainHandler.post {
+                              cleanupPlWebView()
+                              result.success(jsonStr)
+                          }
+                      }
+                  }
+
+                  fun finishError(msg: String) {
+                      if (replied.compareAndSet(false, true)) {
+                          mainHandler.post {
+                              cleanupPlWebView()
+                              result.error("PL_ERR", msg, null)
+                          }
+                      }
+                  }
+
+                  val wv = WebView(this).apply {
+                      alpha = 0.01f
+                      translationX = -7000f
+                      layoutParams = FrameLayout.LayoutParams(dp(360), dp(640))
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.loadsImagesAutomatically = false
+                      settings.userAgentString = mobileUserAgent
+                  }
+
+                  val cm = CookieManager.getInstance()
+                  cm.setAcceptCookie(true)
+                  cm.setAcceptThirdPartyCookies(wv, true)
+
+                  wv.addJavascriptInterface(object {
+                      @JavascriptInterface
+                      fun onPlaylistData(jsonStr: String) {
+                          finishSuccess(jsonStr)
+                      }
+                  }, "BatoPlaylist")
+
+                  wv.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          super.onPageFinished(view, url)
+                          val js = """
+                              (function() {
+                                function readText(obj) {
+                                  if (!obj) return '';
+                                  if (typeof obj === 'string') return obj;
+                                  if (obj.simpleText) return obj.simpleText;
+                                  if (Array.isArray(obj.runs)) return obj.runs.map(function(r){ return r.text || ''; }).join('');
+                                  return '';
+                                }
+                                function tryScrape() {
+                                  try {
+                                    var songs = [];
+                                    var seen = {};
+                                    var plTitle = (document.title || '').replace(' - YouTube', '').trim();
+
+                                    if (window.ytInitialData) {
+                                      var data = window.ytInitialData;
+                                      try {
+                                        var metaTitle = data.metadata && data.metadata.playlistMetadataRenderer && data.metadata.playlistMetadataRenderer.title;
+                                        if (metaTitle) plTitle = metaTitle;
+                                      } catch(e) {}
+
+                                      function walk(node) {
+                                        if (!node || typeof node !== 'object') return;
+                                        if (node.playlistVideoRenderer && node.playlistVideoRenderer.videoId) {
+                                          var r = node.playlistVideoRenderer;
+                                          var vid = r.videoId;
+                                          if (!seen[vid]) {
+                                            seen[vid] = true;
+                                            songs.push({
+                                              id: vid,
+                                              title: readText(r.title) || 'Bilinmeyen Parça',
+                                              artist: readText(r.shortBylineText) || 'YouTube',
+                                              thumb: 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg',
+                                              durationSec: parseInt(r.lengthSeconds || '0', 10) || 0
+                                            });
+                                          }
+                                        }
+                                        if (node.playlistPanelVideoRenderer && node.playlistPanelVideoRenderer.videoId) {
+                                          var p = node.playlistPanelVideoRenderer;
+                                          var pvid = p.videoId;
+                                          if (!seen[pvid]) {
+                                            seen[pvid] = true;
+                                            songs.push({
+                                              id: pvid,
+                                              title: readText(p.title) || 'Bilinmeyen Parça',
+                                              artist: readText(p.shortBylineText) || 'YouTube',
+                                              thumb: 'https://i.ytimg.com/vi/' + pvid + '/hqdefault.jpg',
+                                              durationSec: 0
+                                            });
+                                          }
+                                        }
+                                        if (Array.isArray(node)) {
+                                          for (var i = 0; i < node.length; i++) walk(node[i]);
+                                        } else {
+                                          var keys = Object.keys(node);
+                                          for (var j = 0; j < keys.length; j++) walk(node[keys[j]]);
+                                        }
+                                      }
+                                      walk(data);
+                                    }
+
+                                    // Yedek: DOM uzerinden sarki linklerini topla
+                                    if (songs.length === 0) {
+                                      var links = document.querySelectorAll('a[href*="/watch?v="]');
+                                      for (var k = 0; k < links.length; k++) {
+                                        var href = links[k].getAttribute('href') || '';
+                                        var m = href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+                                        if (m && !seen[m[1]]) {
+                                          var txt = (links[k].innerText || links[k].getAttribute('title') || '').trim();
+                                          if (txt.length > 1) {
+                                            seen[m[1]] = true;
+                                            var lines = txt.split('\n').map(function(s){ return s.trim(); }).filter(Boolean);
+                                            songs.push({
+                                              id: m[1],
+                                              title: lines[0] || 'Bilinmeyen Parça',
+                                              artist: lines[1] || 'YouTube',
+                                              thumb: 'https://i.ytimg.com/vi/' + m[1] + '/hqdefault.jpg',
+                                              durationSec: 0
+                                            });
+                                          }
+                                        }
+                                      }
+                                    }
+
+                                    if (songs.length > 0) {
+                                      BatoPlaylist.onPlaylistData(JSON.stringify({
+                                        title: plTitle || 'YouTube Listesi',
+                                        songs: songs
+                                      }));
+                                      return true;
+                                    }
+                                  } catch(e) {}
+                                  return false;
+                                }
+                                if (!tryScrape()) {
+                                  var count = 0;
+                                  var t = setInterval(function() {
+                                    count++;
+                                    if (tryScrape() || count > 22) clearInterval(t);
+                                  }, 500);
+                                }
+                              })();
+                          """.trimIndent()
+                          view?.evaluateJavascript(js, null)
+                      }
+                  }
+
+                  (window.decorView as? ViewGroup)?.addView(wv)
+                  plWebView = wv
+
+                  val timeout = Runnable {
+                      finishError("Liste zaman aşımına uğradı veya boş.")
+                  }
+                  plTimeout = timeout
+                  mainHandler.postDelayed(timeout, 15000)
+
+                  wv.loadUrl("https://m.youtube.com/playlist?list=$playlistId")
               }
 
               private fun checkWifiConnected(): Boolean {
@@ -907,6 +1099,7 @@ jobs:
 
               override fun onDestroy() {
                   try {
+                      cleanupPlWebView()
                       cleanupDlWebView()
                       MusicForegroundService.onAction = null
                       stopService(Intent(this, MusicForegroundService::class.java))
