@@ -115,6 +115,7 @@ class _MainShellState extends State<MainShell> {
   bool _isListening = false;
   bool _isLoadingAudio = false;
   bool _isLoadingRecs = false;
+  bool _isImportingPlaylist = false;
   bool _isPlaying = false;
   bool _isPlayingOffline = false;
   bool _isShuffle = false;
@@ -148,7 +149,6 @@ class _MainShellState extends State<MainShell> {
     super.initState();
     _initApp();
 
-    // Yerel (cevrimdisi) oynatici dinleyicileri
     _localPlayer.positionStream.listen((pos) {
       if (_isPlayingOffline && mounted) {
         setState(() => _positionSec = pos.inSeconds);
@@ -180,7 +180,6 @@ class _MainShellState extends State<MainShell> {
       }
     });
 
-    // Android tarafindan gelen durum ve kilit ekrani tuslari
     _playerChannel.setMethodCallHandler((call) async {
       if (call.method == 'onMediaAction') {
         final action = call.arguments?.toString() ?? '';
@@ -269,6 +268,7 @@ class _MainShellState extends State<MainShell> {
       await _playerChannel.invokeMethod('updateNotification', {
         'title': song.title,
         'artist': song.artist,
+        'thumb': song.thumb,
         'isPlaying': _isPlaying,
       });
     } catch (_) {}
@@ -368,16 +368,17 @@ class _MainShellState extends State<MainShell> {
     setState(() => _downloadingIds.add(song.id));
     _modalSetter?.call(() {});
 
-    bool ok = false;
+    String? errorMsg;
     try {
-      ok = await _playerChannel.invokeMethod<bool>('downloadAudio', {
-            'videoId': song.id,
-            'filePath': _localFilePath(song.id),
-          }) ??
-          false;
-    } catch (_) {
-      ok = false;
+      errorMsg = await _playerChannel.invokeMethod<String>('downloadAudio', {
+        'videoId': song.id,
+        'filePath': _localFilePath(song.id),
+      });
+    } catch (e) {
+      errorMsg = e.toString();
     }
+
+    final ok = errorMsg == null;
 
     if (mounted) {
       setState(() {
@@ -391,7 +392,7 @@ class _MainShellState extends State<MainShell> {
       if (showFeedback) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(ok ? '"${song.title}" indirildi.' : 'İndirme başarısız oldu.'),
+            content: Text(ok ? '"${song.title}" indirildi.' : 'İndirme hatası: $errorMsg'),
           ),
         );
       }
@@ -440,6 +441,80 @@ class _MainShellState extends State<MainShell> {
       _downloadedSongs.removeWhere((s) => s.id == song.id);
     });
     _saveData();
+  }
+
+  Future<void> _importYoutubePlaylist(String urlOrId) async {
+    final input = urlOrId.trim();
+    if (input.isEmpty) return;
+
+    setState(() => _isImportingPlaylist = true);
+    try {
+      final plInfo = await _yt.playlists.get(input);
+      final videos = await _yt.playlists.getVideos(plInfo.id).toList();
+      final importedSongs = videos
+          .map((v) => Song(
+                id: v.id.value,
+                title: v.title,
+                artist: v.author,
+                thumb: v.thumbnails.highResUrl,
+                durationSec: v.duration?.inSeconds ?? 0,
+              ))
+          .toList();
+
+      if (importedSongs.isEmpty) {
+        throw Exception('Liste boş veya gizli (Herkese açık / Liste dışı yapın)');
+      }
+
+      if (mounted) {
+        setState(() {
+          _playlists.insert(0, UserPlaylist(name: plInfo.title, songs: importedSongs));
+          _isImportingPlaylist = false;
+        });
+        _saveData();
+        _syncWifiDownloads();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('"${plInfo.title}" (${importedSongs.length} parça) aktarıldı!')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isImportingPlaylist = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Liste aktarılamadı: $e')),
+        );
+      }
+    }
+  }
+
+  void _showImportPlaylistDialog() {
+    final ctrl = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        backgroundColor: const Color(0xFF212121),
+        title: const Text('YouTube Listesi Aktar'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            hintText: 'YouTube / YT Music liste linkini yapıştırın',
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('İptal')),
+          ElevatedButton(
+            onPressed: () {
+              final link = ctrl.text.trim();
+              if (link.isNotEmpty) {
+                Navigator.pop(context);
+                _importYoutubePlaylist(link);
+              }
+            },
+            child: const Text('Aktar'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _onSearchChanged(String text) {
@@ -659,6 +734,7 @@ class _MainShellState extends State<MainShell> {
           'videoId': song.id,
           'title': song.title,
           'artist': song.artist,
+          'thumb': song.thumb,
         });
       } catch (e) {
         if (mounted) {
@@ -716,7 +792,6 @@ class _MainShellState extends State<MainShell> {
       return;
     }
 
-    // Sira bitti: benzer sarkilardan otomatik devam et
     final current = _currentSong;
     if (current == null) return;
     setState(() => _isLoadingAudio = true);
@@ -1188,6 +1263,7 @@ class _MainShellState extends State<MainShell> {
                                 onPressed: () {
                                   setState(() => _isShuffle = false);
                                   _playQueue(songs, 0);
+                                  _openFullPlayer();
                                 },
                                 icon: const Icon(Icons.play_arrow),
                                 label: const Text('Oynat', style: TextStyle(fontWeight: FontWeight.bold)),
@@ -1205,6 +1281,7 @@ class _MainShellState extends State<MainShell> {
                                   final shuffled = List<Song>.from(songs)..shuffle(_rng);
                                   setState(() => _isShuffle = true);
                                   _playQueue(shuffled, 0);
+                                  _openFullPlayer();
                                 },
                                 icon: const Icon(Icons.shuffle),
                                 label: const Text('Karışık Çal', style: TextStyle(fontWeight: FontWeight.bold)),
@@ -1233,7 +1310,10 @@ class _MainShellState extends State<MainShell> {
                                   ),
                                 ],
                               ),
-                              onTap: () => _playQueue(songs, i),
+                              onTap: () {
+                                _playQueue(songs, i);
+                                _openFullPlayer();
+                              },
                               trailing: IconButton(
                                 icon: const Icon(Icons.delete_outline, color: Colors.white54),
                                 onPressed: () {
@@ -1553,21 +1633,43 @@ class _MainShellState extends State<MainShell> {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text('Kitaplık', style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
-                  if (_downloadingIds.isNotEmpty)
-                    Row(
-                      children: const [
-                        SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.greenAccent),
+                  Row(
+                    children: [
+                      if (_isImportingPlaylist)
+                        const Padding(
+                          padding: EdgeInsets.only(right: 10),
+                          child: SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                          ),
+                        )
+                      else
+                        TextButton.icon(
+                          onPressed: _showImportPlaylistDialog,
+                          icon: const Icon(Icons.link, size: 18, color: Colors.white),
+                          label: const Text('YT Aktar', style: TextStyle(color: Colors.white)),
                         ),
-                        SizedBox(width: 6),
-                        Text('İndiriliyor...', style: TextStyle(color: Colors.greenAccent, fontSize: 12)),
-                      ],
-                    ),
+                    ],
+                  ),
                 ],
               ),
-              const SizedBox(height: 20),
+              if (_downloadingIds.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Row(
+                    children: const [
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.greenAccent),
+                      ),
+                      SizedBox(width: 8),
+                      Text('Şarkılar indiriliyor...', style: TextStyle(color: Colors.greenAccent, fontSize: 12)),
+                    ],
+                  ),
+                ),
+              const SizedBox(height: 18),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: Container(
