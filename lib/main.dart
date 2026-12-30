@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
@@ -101,10 +103,13 @@ class _MainShellState extends State<MainShell> {
   final TextEditingController _searchCtrl = TextEditingController();
   final Random _rng = Random();
 
+  Timer? _suggestDebounce;
+
   int _tabIndex = 0;
   bool _isSearching = false;
   bool _isListening = false;
   bool _isLoadingAudio = false;
+  bool _isLoadingRecs = false;
   bool _isPlaying = false;
   bool _isShuffle = false;
   bool _isRepeatOne = false;
@@ -115,8 +120,10 @@ class _MainShellState extends State<MainShell> {
   StateSetter? _modalSetter;
 
   List<Song> _searchResults = [];
+  List<String> _suggestions = [];
   List<String> _searchHistory = [];
   List<Song> _recentSongs = [];
+  List<Song> _recommendedSongs = [];
   List<Song> _likedSongs = [];
   List<UserPlaylist> _playlists = [];
 
@@ -164,6 +171,7 @@ class _MainShellState extends State<MainShell> {
 
   @override
   void dispose() {
+    _suggestDebounce?.cancel();
     _yt.close();
     _searchCtrl.dispose();
     super.dispose();
@@ -198,6 +206,22 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
+  Future<void> _openSongSearch() async {
+    try {
+      final launched = await _playerChannel.invokeMethod<bool>('openSongSearch') ?? false;
+      if (!launched && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Mırıldanma servisi bulunamadı, sözleri sesli söylemek için mikrofon açılıyor...'),
+          ),
+        );
+        _toggleVoiceSearch();
+      }
+    } catch (_) {
+      _toggleVoiceSearch();
+    }
+  }
+
   Future<void> _loadData() async {
     final prefs = await SharedPreferences.getInstance();
     setState(() {
@@ -215,6 +239,10 @@ class _MainShellState extends State<MainShell> {
         _playlists = (jsonDecode(plRaw) as List).map((e) => UserPlaylist.fromJson(e)).toList();
       }
     });
+
+    if (_recentSongs.isNotEmpty) {
+      _refreshRecommendations(_recentSongs.first);
+    }
   }
 
   Future<void> _saveData() async {
@@ -225,12 +253,48 @@ class _MainShellState extends State<MainShell> {
     await prefs.setString('playlists', jsonEncode(_playlists.map((e) => e.toJson()).toList()));
   }
 
+  void _onSearchChanged(String text) {
+    _suggestDebounce?.cancel();
+    final q = text.trim();
+    if (q.isEmpty) {
+      setState(() {
+        _suggestions = [];
+        _searchResults = [];
+      });
+      return;
+    }
+    setState(() => _searchResults = []);
+    _suggestDebounce = Timer(const Duration(milliseconds: 220), () {
+      _fetchSuggestions(q);
+    });
+  }
+
+  Future<void> _fetchSuggestions(String query) async {
+    try {
+      final uri = Uri.parse(
+        'https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=tr&q=${Uri.encodeComponent(query)}',
+      );
+      final res = await http.get(uri).timeout(const Duration(seconds: 4));
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+        if (decoded is List && decoded.length > 1 && decoded[1] is List) {
+          final list = (decoded[1] as List).map((e) => e.toString()).toList();
+          if (mounted && _searchCtrl.text.trim() == query) {
+            setState(() => _suggestions = list);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
   Future<void> _searchSongs(String query) async {
     final q = query.trim();
     if (q.isEmpty) return;
 
+    FocusScope.of(context).unfocus();
     setState(() {
       _isSearching = true;
+      _suggestions = [];
       _searchCtrl.text = q;
       _searchHistory.remove(q);
       _searchHistory.insert(0, q);
@@ -262,6 +326,57 @@ class _MainShellState extends State<MainShell> {
           const SnackBar(content: Text('Arama sırasında bir hata oluştu.')),
         );
       }
+    }
+  }
+
+  Future<List<Song>> _fetchRelatedSongs(Song seed) async {
+    try {
+      final video = await _yt.videos.get(seed.id);
+      final related = await _yt.videos.getRelatedVideos(video);
+      if (related != null && related.isNotEmpty) {
+        return related
+            .where((v) => v.id.value != seed.id)
+            .take(12)
+            .map((v) => Song(
+                  id: v.id.value,
+                  title: v.title,
+                  artist: v.author,
+                  thumb: v.thumbnails.highResUrl,
+                  durationSec: v.duration?.inSeconds ?? 0,
+                ))
+            .toList();
+      }
+    } catch (_) {}
+
+    // Yedek: sanatci veya sarki adina gore benzerleri getir
+    try {
+      final query = seed.artist.isNotEmpty ? '${seed.artist} şarkıları' : seed.title;
+      final res = await _yt.search.search(query);
+      return res
+          .where((v) => v.id.value != seed.id)
+          .take(10)
+          .map((v) => Song(
+                id: v.id.value,
+                title: v.title,
+                artist: v.author,
+                thumb: v.thumbnails.highResUrl,
+                durationSec: v.duration?.inSeconds ?? 0,
+              ))
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _refreshRecommendations(Song seed) async {
+    if (_isLoadingRecs) return;
+    setState(() => _isLoadingRecs = true);
+    final recs = await _fetchRelatedSongs(seed);
+    if (mounted) {
+      setState(() {
+        if (recs.isNotEmpty) _recommendedSongs = recs;
+        _isLoadingRecs = false;
+      });
     }
   }
 
@@ -326,6 +441,7 @@ class _MainShellState extends State<MainShell> {
     _recentSongs.insert(0, song);
     if (_recentSongs.length > 20) _recentSongs = _recentSongs.sublist(0, 20);
     _saveData();
+    _refreshRecommendations(song);
 
     try {
       await _playerChannel.invokeMethod('playVideo', {
@@ -361,14 +477,36 @@ class _MainShellState extends State<MainShell> {
     _modalSetter?.call(() {});
   }
 
-  void _playNext() {
+  Future<void> _playNext() async {
     if (_queue.isEmpty) return;
+
     if (_isShuffle && _queue.length > 1) {
       int nextIdx = _rng.nextInt(_queue.length);
       if (nextIdx == _queueIndex) nextIdx = (nextIdx + 1) % _queue.length;
-      _playQueue(_queue, nextIdx);
-    } else if (_queueIndex + 1 < _queue.length) {
-      _playQueue(_queue, _queueIndex + 1);
+      await _playQueue(_queue, nextIdx);
+      return;
+    }
+
+    if (_queueIndex + 1 < _queue.length) {
+      await _playQueue(_queue, _queueIndex + 1);
+      return;
+    }
+
+    // Sira bitti: benzer sarkilardan otomatik devam et
+    final current = _currentSong;
+    if (current == null) return;
+    setState(() => _isLoadingAudio = true);
+    final related = await _fetchRelatedSongs(current);
+    final existingIds = _queue.map((e) => e.id).toSet();
+    final fresh = related.where((s) => !existingIds.contains(s.id)).toList();
+
+    if (fresh.isNotEmpty) {
+      final newQueue = [..._queue, ...fresh];
+      await _playQueue(newQueue, _queue.length);
+    } else if (related.isNotEmpty) {
+      await _playQueue(related, 0);
+    } else {
+      if (mounted) setState(() => _isLoadingAudio = false);
     }
   }
 
@@ -738,30 +876,75 @@ class _MainShellState extends State<MainShell> {
                       style: TextStyle(color: Colors.white54),
                     ),
                   )
-                : ListView.builder(
-                    itemCount: songs.length,
-                    itemBuilder: (_, i) {
-                      final s = songs[i];
-                      return ListTile(
-                        leading: ClipRRect(
-                          borderRadius: BorderRadius.circular(6),
-                          child: Image.network(s.thumb, width: 52, height: 52, fit: BoxFit.cover),
-                        ),
-                        title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text(s.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        onTap: () => _playQueue(songs, i),
-                        trailing: canRemove
-                            ? IconButton(
-                                icon: const Icon(Icons.delete_outline, color: Colors.white54),
+                : Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.white,
+                                  foregroundColor: Colors.black,
+                                  padding: const EdgeInsets.symmetric(vertical: 12),
+                                ),
                                 onPressed: () {
-                                  setState(() => songs.removeAt(i));
-                                  setInner(() {});
-                                  _saveData();
+                                  setState(() => _isShuffle = false);
+                                  _playQueue(songs, 0);
                                 },
-                              )
-                            : null,
-                      );
-                    },
+                                icon: const Icon(Icons.play_arrow),
+                                label: const Text('Oynat', style: TextStyle(fontWeight: FontWeight.bold)),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.white,
+                                  side: const BorderSide(color: Colors.white38),
+                                  padding: const EdgeInsets.symmetric(vertical: 12),
+                                ),
+                                onPressed: () {
+                                  final shuffled = List<Song>.from(songs)..shuffle(_rng);
+                                  setState(() => _isShuffle = true);
+                                  _playQueue(shuffled, 0);
+                                },
+                                icon: const Icon(Icons.shuffle),
+                                label: const Text('Karışık Çal', style: TextStyle(fontWeight: FontWeight.bold)),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: ListView.builder(
+                          itemCount: songs.length,
+                          itemBuilder: (_, i) {
+                            final s = songs[i];
+                            return ListTile(
+                              leading: ClipRRect(
+                                borderRadius: BorderRadius.circular(6),
+                                child: Image.network(s.thumb, width: 52, height: 52, fit: BoxFit.cover),
+                              ),
+                              title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              subtitle: Text(s.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              onTap: () => _playQueue(songs, i),
+                              trailing: canRemove
+                                  ? IconButton(
+                                      icon: const Icon(Icons.delete_outline, color: Colors.white54),
+                                      onPressed: () {
+                                        setState(() => songs.removeAt(i));
+                                        setInner(() {});
+                                        _saveData();
+                                      },
+                                    )
+                                  : null,
+                            );
+                          },
+                        ),
+                      ),
+                    ],
                   ),
           ),
         ),
@@ -855,7 +1038,7 @@ class _MainShellState extends State<MainShell> {
             GridView.builder(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              itemCount: _recentSongs.length.clamp(0, 9),
+              itemCount: _recentSongs.length.clamp(0, 6),
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 3,
                 crossAxisSpacing: 10,
@@ -883,12 +1066,41 @@ class _MainShellState extends State<MainShell> {
               },
             ),
           ],
+          if (_recommendedSongs.isNotEmpty) ...[
+            const SizedBox(height: 26),
+            const Text('Senin İçin Önerilenler', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 10),
+            ..._recommendedSongs.asMap().entries.map((entry) {
+              final i = entry.key;
+              final s = entry.value;
+              return ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: Image.network(s.thumb, width: 52, height: 52, fit: BoxFit.cover),
+                ),
+                title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: Text(s.artist, maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white60, fontSize: 13)),
+                onTap: () => _playQueue(_recommendedSongs, i),
+                trailing: IconButton(
+                  icon: const Icon(Icons.more_vert),
+                  onPressed: () => _showAddToPlaylistSheet(s),
+                ),
+              );
+            }),
+          ],
         ],
       ),
     );
   }
 
   Widget _buildSearchTab() {
+    final queryText = _searchCtrl.text.trim().toLowerCase();
+    final matchingHistory = queryText.isEmpty
+        ? _searchHistory
+        : _searchHistory.where((h) => h.toLowerCase().contains(queryText)).toList();
+
     return SafeArea(
       child: Column(
         children: [
@@ -905,6 +1117,7 @@ class _MainShellState extends State<MainShell> {
                     child: TextField(
                       controller: _searchCtrl,
                       textInputAction: TextInputAction.search,
+                      onChanged: _onSearchChanged,
                       onSubmitted: _searchSongs,
                       decoration: InputDecoration(
                         hintText: _isListening ? 'Dinleniyor...' : 'Aramak için yazın',
@@ -917,6 +1130,7 @@ class _MainShellState extends State<MainShell> {
                                   setState(() {
                                     _searchCtrl.clear();
                                     _searchResults.clear();
+                                    _suggestions.clear();
                                   });
                                 },
                               )
@@ -926,12 +1140,22 @@ class _MainShellState extends State<MainShell> {
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 CircleAvatar(
                   backgroundColor: _isListening ? const Color(0xFFFF0033) : const Color(0xFF1F1F1F),
                   child: IconButton(
                     icon: Icon(_isListening ? Icons.mic : Icons.mic_none, color: Colors.white),
+                    tooltip: 'Sesli Arama',
                     onPressed: _toggleVoiceSearch,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                CircleAvatar(
+                  backgroundColor: const Color(0xFF1F1F1F),
+                  child: IconButton(
+                    icon: const Icon(Icons.graphic_eq, color: Colors.white),
+                    tooltip: 'Melodi / Şarkı Tanıma',
+                    onPressed: _openSongSearch,
                   ),
                 ),
               ],
@@ -939,32 +1163,7 @@ class _MainShellState extends State<MainShell> {
           ),
           if (_isSearching)
             const Expanded(child: Center(child: CircularProgressIndicator(color: Colors.white)))
-          else if (_searchResults.isEmpty)
-            Expanded(
-              child: _searchHistory.isEmpty
-                  ? const Center(
-                      child: Text('Şarkı, sanatçı veya söz aratın', style: TextStyle(color: Colors.white54)),
-                    )
-                  : ListView.builder(
-                      itemCount: _searchHistory.length,
-                      itemBuilder: (_, i) {
-                        final h = _searchHistory[i];
-                        return ListTile(
-                          leading: const Icon(Icons.history, color: Colors.white54),
-                          title: Text(h),
-                          onTap: () => _searchSongs(h),
-                          trailing: IconButton(
-                            icon: const Icon(Icons.close, size: 18, color: Colors.white38),
-                            onPressed: () {
-                              setState(() => _searchHistory.removeAt(i));
-                              _saveData();
-                            },
-                          ),
-                        );
-                      },
-                    ),
-            )
-          else
+          else if (_searchResults.isNotEmpty)
             Expanded(
               child: ListView.builder(
                 itemCount: _searchResults.length,
@@ -989,6 +1188,45 @@ class _MainShellState extends State<MainShell> {
                     ),
                   );
                 },
+              ),
+            )
+          else if (_suggestions.isNotEmpty || matchingHistory.isNotEmpty)
+            Expanded(
+              child: ListView(
+                children: [
+                  ...matchingHistory.take(4).map((h) => ListTile(
+                        leading: const Icon(Icons.history, color: Colors.white54),
+                        title: Text(h),
+                        onTap: () => _searchSongs(h),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.north_west, size: 18, color: Colors.white54),
+                          onPressed: () {
+                            _searchCtrl.text = h;
+                            _onSearchChanged(h);
+                          },
+                        ),
+                      )),
+                  ..._suggestions
+                      .where((s) => !matchingHistory.contains(s))
+                      .map((sug) => ListTile(
+                            leading: const Icon(Icons.search, color: Colors.white54),
+                            title: Text(sug),
+                            onTap: () => _searchSongs(sug),
+                            trailing: IconButton(
+                              icon: const Icon(Icons.north_west, size: 18, color: Colors.white54),
+                              onPressed: () {
+                                _searchCtrl.text = sug;
+                                _onSearchChanged(sug);
+                              },
+                            ),
+                          )),
+                ],
+              ),
+            )
+          else
+            const Expanded(
+              child: Center(
+                child: Text('Şarkı, sanatçı veya söz aratın', style: TextStyle(color: Colors.white54)),
               ),
             ),
         ],
