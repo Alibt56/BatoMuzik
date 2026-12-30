@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'package:just_audio/just_audio.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
@@ -99,11 +102,13 @@ class _MainShellState extends State<MainShell> {
   static const MethodChannel _playerChannel = MethodChannel('com.ali.ytm_player/ytdlp');
 
   final YoutubeExplode _yt = YoutubeExplode();
+  final AudioPlayer _localPlayer = AudioPlayer();
   final SpeechToText _speech = SpeechToText();
   final TextEditingController _searchCtrl = TextEditingController();
   final Random _rng = Random();
 
   Timer? _suggestDebounce;
+  String? _downloadDir;
 
   int _tabIndex = 0;
   bool _isSearching = false;
@@ -111,9 +116,11 @@ class _MainShellState extends State<MainShell> {
   bool _isLoadingAudio = false;
   bool _isLoadingRecs = false;
   bool _isPlaying = false;
+  bool _isPlayingOffline = false;
   bool _isShuffle = false;
   bool _isRepeatOne = false;
   bool _hasCookies = false;
+  bool _isSyncingDownloads = false;
 
   int _positionSec = 0;
   int _durationSec = 0;
@@ -125,6 +132,8 @@ class _MainShellState extends State<MainShell> {
   List<Song> _recentSongs = [];
   List<Song> _recommendedSongs = [];
   List<Song> _likedSongs = [];
+  List<Song> _downloadedSongs = [];
+  final Set<String> _downloadingIds = {};
   List<UserPlaylist> _playlists = [];
 
   List<Song> _queue = [];
@@ -137,16 +146,74 @@ class _MainShellState extends State<MainShell> {
   @override
   void initState() {
     super.initState();
-    _loadData();
-    _checkCookies();
+    _initApp();
+
+    // Yerel (cevrimdisi) oynatici dinleyicileri
+    _localPlayer.positionStream.listen((pos) {
+      if (_isPlayingOffline && mounted) {
+        setState(() => _positionSec = pos.inSeconds);
+        _modalSetter?.call(() {});
+      }
+    });
+    _localPlayer.durationStream.listen((dur) {
+      if (_isPlayingOffline && dur != null && mounted) {
+        setState(() => _durationSec = dur.inSeconds);
+        _modalSetter?.call(() {});
+      }
+    });
+    _localPlayer.playerStateStream.listen((state) {
+      if (!_isPlayingOffline) return;
+      if (state.processingState == ProcessingState.completed) {
+        if (_isRepeatOne) {
+          _localPlayer.seek(Duration.zero);
+          _localPlayer.play();
+        } else {
+          _playNext();
+        }
+      } else if (mounted) {
+        final playing = state.playing;
+        if (_isPlaying != playing) {
+          setState(() => _isPlaying = playing);
+          _modalSetter?.call(() {});
+          _syncNotification();
+        }
+      }
+    });
+
+    // Android tarafindan gelen durum ve kilit ekrani tuslari
     _playerChannel.setMethodCallHandler((call) async {
-      if (call.method == 'onPlayerState' && call.arguments is Map) {
+      if (call.method == 'onMediaAction') {
+        final action = call.arguments?.toString() ?? '';
+        switch (action) {
+          case 'toggle':
+            if (_isPlaying) {
+              await _pause();
+            } else {
+              await _resume();
+            }
+            break;
+          case 'play':
+            await _resume();
+            break;
+          case 'pause':
+            await _pause();
+            break;
+          case 'next':
+            await _playNext();
+            break;
+          case 'prev':
+            _playPrev();
+            break;
+        }
+      } else if (call.method == 'onPlayerState' && call.arguments is Map) {
+        if (_isPlayingOffline) return;
         final args = call.arguments as Map;
         final playing = args['playing'] == true;
         final pos = (args['position'] as num?)?.toInt() ?? 0;
         final dur = (args['duration'] as num?)?.toInt() ?? 0;
         final ended = args['ended'] == true;
 
+        final stateChanged = _isPlaying != playing;
         if (mounted) {
           setState(() {
             _isPlaying = playing;
@@ -156,6 +223,7 @@ class _MainShellState extends State<MainShell> {
           });
           _modalSetter?.call(() {});
         }
+        if (stateChanged) _syncNotification();
 
         if (ended) {
           if (_isRepeatOne) {
@@ -169,12 +237,41 @@ class _MainShellState extends State<MainShell> {
     });
   }
 
+  Future<void> _initApp() async {
+    final dir = await getApplicationDocumentsDirectory();
+    _downloadDir = '${dir.path}/downloads';
+    await Directory(_downloadDir!).create(recursive: true);
+    await _loadData();
+    await _checkCookies();
+    _syncWifiDownloads();
+  }
+
   @override
   void dispose() {
     _suggestDebounce?.cancel();
+    _localPlayer.dispose();
     _yt.close();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  String _localFilePath(String songId) => '$_downloadDir/$songId.m4a';
+
+  bool _isDownloaded(String songId) {
+    if (_downloadDir == null) return false;
+    return File(_localFilePath(songId)).existsSync();
+  }
+
+  Future<void> _syncNotification() async {
+    final song = _currentSong;
+    if (song == null) return;
+    try {
+      await _playerChannel.invokeMethod('updateNotification', {
+        'title': song.title,
+        'artist': song.artist,
+        'isPlaying': _isPlaying,
+      });
+    } catch (_) {}
   }
 
   Future<void> _checkCookies() async {
@@ -191,17 +288,13 @@ class _MainShellState extends State<MainShell> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(
-              ok ? 'YouTube oturumu kaydedildi!' : 'Giriş kaydedilemedi.',
-            ),
+            content: Text(ok ? 'YouTube oturumu kaydedildi!' : 'Giriş kaydedilemedi.'),
           ),
         );
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Giriş hatası: $e')),
-        );
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Giriş hatası: $e')));
       }
     }
   }
@@ -238,6 +331,13 @@ class _MainShellState extends State<MainShell> {
       if (plRaw != null) {
         _playlists = (jsonDecode(plRaw) as List).map((e) => UserPlaylist.fromJson(e)).toList();
       }
+      final dlRaw = prefs.getString('downloadedSongs');
+      if (dlRaw != null) {
+        _downloadedSongs = (jsonDecode(dlRaw) as List)
+            .map((e) => Song.fromJson(e))
+            .where((s) => _isDownloaded(s.id))
+            .toList();
+      }
     });
 
     if (_recentSongs.isNotEmpty) {
@@ -251,6 +351,95 @@ class _MainShellState extends State<MainShell> {
     await prefs.setString('recentSongs', jsonEncode(_recentSongs.map((e) => e.toJson()).toList()));
     await prefs.setString('likedSongs', jsonEncode(_likedSongs.map((e) => e.toJson()).toList()));
     await prefs.setString('playlists', jsonEncode(_playlists.map((e) => e.toJson()).toList()));
+    await prefs.setString('downloadedSongs', jsonEncode(_downloadedSongs.map((e) => e.toJson()).toList()));
+  }
+
+  Future<bool> _downloadSingleSong(Song song, {bool showFeedback = false}) async {
+    if (_downloadDir == null) return false;
+    if (_isDownloaded(song.id)) {
+      if (!_downloadedSongs.any((s) => s.id == song.id)) {
+        setState(() => _downloadedSongs.insert(0, song));
+        _saveData();
+      }
+      return true;
+    }
+    if (_downloadingIds.contains(song.id)) return false;
+
+    setState(() => _downloadingIds.add(song.id));
+    _modalSetter?.call(() {});
+
+    bool ok = false;
+    try {
+      ok = await _playerChannel.invokeMethod<bool>('downloadAudio', {
+            'videoId': song.id,
+            'filePath': _localFilePath(song.id),
+          }) ??
+          false;
+    } catch (_) {
+      ok = false;
+    }
+
+    if (mounted) {
+      setState(() {
+        _downloadingIds.remove(song.id);
+        if (ok && !_downloadedSongs.any((s) => s.id == song.id)) {
+          _downloadedSongs.insert(0, song);
+        }
+      });
+      _modalSetter?.call(() {});
+      if (ok) _saveData();
+      if (showFeedback) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(ok ? '"${song.title}" indirildi.' : 'İndirme başarısız oldu.'),
+          ),
+        );
+      }
+    }
+    return ok;
+  }
+
+  Future<void> _syncWifiDownloads() async {
+    if (_isSyncingDownloads || _downloadDir == null) return;
+    bool onWifi = false;
+    try {
+      onWifi = await _playerChannel.invokeMethod<bool>('isWifiConnected') ?? false;
+    } catch (_) {}
+    if (!onWifi) return;
+
+    final pending = <Song>[];
+    final seen = <String>{};
+    for (final s in _likedSongs) {
+      if (!_isDownloaded(s.id) && seen.add(s.id)) pending.add(s);
+    }
+    for (final pl in _playlists) {
+      for (final s in pl.songs) {
+        if (!_isDownloaded(s.id) && seen.add(s.id)) pending.add(s);
+      }
+    }
+    if (pending.isEmpty) return;
+
+    _isSyncingDownloads = true;
+    try {
+      for (final song in pending) {
+        final stillWifi = await _playerChannel.invokeMethod<bool>('isWifiConnected') ?? false;
+        if (!stillWifi) break;
+        await _downloadSingleSong(song);
+      }
+    } finally {
+      _isSyncingDownloads = false;
+    }
+  }
+
+  void _deleteDownload(Song song) {
+    try {
+      final f = File(_localFilePath(song.id));
+      if (f.existsSync()) f.deleteSync();
+    } catch (_) {}
+    setState(() {
+      _downloadedSongs.removeWhere((s) => s.id == song.id);
+    });
+    _saveData();
   }
 
   void _onSearchChanged(String text) {
@@ -323,7 +512,7 @@ class _MainShellState extends State<MainShell> {
       if (mounted) {
         setState(() => _isSearching = false);
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Arama sırasında bir hata oluştu.')),
+          const SnackBar(content: Text('İnternet bağlantısı yok veya arama hatası oluştu.')),
         );
       }
     }
@@ -348,7 +537,6 @@ class _MainShellState extends State<MainShell> {
       }
     } catch (_) {}
 
-    // Yedek: sanatci veya sarki adina gore benzerleri getir
     try {
       final query = seed.artist.isNotEmpty ? '${seed.artist} şarkıları' : seed.title;
       final res = await _yt.search.search(query);
@@ -426,12 +614,14 @@ class _MainShellState extends State<MainShell> {
   Future<void> _playQueue(List<Song> songs, int index) async {
     if (index < 0 || index >= songs.length) return;
     final song = songs[index];
+    final downloaded = _isDownloaded(song.id);
 
     setState(() {
       _queue = List.from(songs);
       _queueIndex = index;
-      _isLoadingAudio = true;
+      _isLoadingAudio = !downloaded;
       _isPlaying = false;
+      _isPlayingOffline = downloaded;
       _positionSec = 0;
       _durationSec = song.durationSec;
     });
@@ -443,36 +633,70 @@ class _MainShellState extends State<MainShell> {
     _saveData();
     _refreshRecommendations(song);
 
-    try {
-      await _playerChannel.invokeMethod('playVideo', {
-        'videoId': song.id,
-        'title': song.title,
-        'artist': song.artist,
-      });
-    } catch (e) {
-      if (mounted) {
-        setState(() => _isLoadingAudio = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Hata: $e')),
-        );
+    if (downloaded) {
+      try {
+        await _playerChannel.invokeMethod('stopWebView');
+        await _localPlayer.setFilePath(_localFilePath(song.id));
+        await _localPlayer.play();
+        if (mounted) {
+          setState(() {
+            _isPlaying = true;
+            _isLoadingAudio = false;
+          });
+          _modalSetter?.call(() {});
+        }
+        await _syncNotification();
+      } catch (e) {
+        if (mounted) {
+          setState(() => _isLoadingAudio = false);
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Çevrimdışı çalma hatası: $e')));
+        }
+      }
+    } else {
+      try {
+        await _localPlayer.stop();
+        await _playerChannel.invokeMethod('playVideo', {
+          'videoId': song.id,
+          'title': song.title,
+          'artist': song.artist,
+        });
+      } catch (e) {
+        if (mounted) {
+          setState(() => _isLoadingAudio = false);
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Hata: $e')));
+        }
       }
     }
   }
 
   Future<void> _pause() async {
-    await _playerChannel.invokeMethod('pause');
+    if (_isPlayingOffline) {
+      await _localPlayer.pause();
+    } else {
+      await _playerChannel.invokeMethod('pause');
+    }
     if (mounted) setState(() => _isPlaying = false);
     _modalSetter?.call(() {});
+    _syncNotification();
   }
 
   Future<void> _resume() async {
-    await _playerChannel.invokeMethod('resume');
+    if (_isPlayingOffline) {
+      await _localPlayer.play();
+    } else {
+      await _playerChannel.invokeMethod('resume');
+    }
     if (mounted) setState(() => _isPlaying = true);
     _modalSetter?.call(() {});
+    _syncNotification();
   }
 
   Future<void> _seekTo(int seconds) async {
-    await _playerChannel.invokeMethod('seekTo', {'seconds': seconds});
+    if (_isPlayingOffline) {
+      await _localPlayer.seek(Duration(seconds: seconds));
+    } else {
+      await _playerChannel.invokeMethod('seekTo', {'seconds': seconds});
+    }
     if (mounted) setState(() => _positionSec = seconds);
     _modalSetter?.call(() {});
   }
@@ -528,6 +752,7 @@ class _MainShellState extends State<MainShell> {
       }
     });
     _saveData();
+    _syncWifiDownloads();
   }
 
   void _showCreatePlaylistDialog({Song? autoAddSong}) {
@@ -555,6 +780,7 @@ class _MainShellState extends State<MainShell> {
                   ));
                 });
                 _saveData();
+                _syncWifiDownloads();
                 Navigator.pop(context);
                 if (autoAddSong != null) {
                   ScaffoldMessenger.of(context).showSnackBar(
@@ -578,73 +804,95 @@ class _MainShellState extends State<MainShell> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
       ),
       builder: (_) => StatefulBuilder(
-        builder: (ctx, setSheetState) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      'Kitaplığa Ekle',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        builder: (ctx, setSheetState) {
+          final downloaded = _isDownloaded(song.id);
+          final downloading = _downloadingIds.contains(song.id);
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        'Kitaplığa Ekle / İndir',
+                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                      ),
                     ),
                   ),
-                ),
-                ListTile(
-                  leading: Icon(
-                    _isLiked(song) ? Icons.thumb_up : Icons.thumb_up_outlined,
-                    color: _isLiked(song) ? const Color(0xFFFF0033) : Colors.white,
+                  ListTile(
+                    leading: Icon(
+                      downloaded ? Icons.download_done : Icons.download,
+                      color: downloaded ? Colors.greenAccent : Colors.white,
+                    ),
+                    title: Text(
+                      downloaded
+                          ? 'İndirildi (Çevrimdışı hazır)'
+                          : (downloading ? 'İndiriliyor...' : 'Cihaza İndir'),
+                    ),
+                    onTap: downloaded || downloading
+                        ? null
+                        : () {
+                            Navigator.pop(context);
+                            _downloadSingleSong(song, showFeedback: true);
+                          },
                   ),
-                  title: const Text('Beğendiğim müzikler'),
-                  trailing: Icon(
-                    _isLiked(song) ? Icons.check_circle : Icons.circle_outlined,
-                    color: _isLiked(song) ? Colors.white : Colors.white38,
-                  ),
-                  onTap: () {
-                    _toggleLike(song);
-                    setSheetState(() {});
-                  },
-                ),
-                const Divider(color: Colors.white12),
-                ..._playlists.map((pl) {
-                  final exists = pl.songs.any((s) => s.id == song.id);
-                  return ListTile(
-                    leading: const Icon(Icons.queue_music, color: Colors.white70),
-                    title: Text(pl.name),
-                    subtitle: Text('${pl.songs.length} parça', style: const TextStyle(color: Colors.white54)),
+                  ListTile(
+                    leading: Icon(
+                      _isLiked(song) ? Icons.thumb_up : Icons.thumb_up_outlined,
+                      color: _isLiked(song) ? const Color(0xFFFF0033) : Colors.white,
+                    ),
+                    title: const Text('Beğendiğim müzikler'),
                     trailing: Icon(
-                      exists ? Icons.check_circle : Icons.circle_outlined,
-                      color: exists ? Colors.white : Colors.white38,
+                      _isLiked(song) ? Icons.check_circle : Icons.circle_outlined,
+                      color: _isLiked(song) ? Colors.white : Colors.white38,
                     ),
                     onTap: () {
-                      setState(() {
-                        if (exists) {
-                          pl.songs.removeWhere((s) => s.id == song.id);
-                        } else {
-                          pl.songs.add(song);
-                        }
-                      });
-                      _saveData();
+                      _toggleLike(song);
                       setSheetState(() {});
                     },
-                  );
-                }),
-                ListTile(
-                  leading: const Icon(Icons.add_circle_outline, color: Colors.white),
-                  title: const Text('Yeni grup / liste oluştur'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    _showCreatePlaylistDialog(autoAddSong: song);
-                  },
-                ),
-              ],
+                  ),
+                  const Divider(color: Colors.white12),
+                  ..._playlists.map((pl) {
+                    final exists = pl.songs.any((s) => s.id == song.id);
+                    return ListTile(
+                      leading: const Icon(Icons.queue_music, color: Colors.white70),
+                      title: Text(pl.name),
+                      subtitle: Text('${pl.songs.length} parça', style: const TextStyle(color: Colors.white54)),
+                      trailing: Icon(
+                        exists ? Icons.check_circle : Icons.circle_outlined,
+                        color: exists ? Colors.white : Colors.white38,
+                      ),
+                      onTap: () {
+                        setState(() {
+                          if (exists) {
+                            pl.songs.removeWhere((s) => s.id == song.id);
+                          } else {
+                            pl.songs.add(song);
+                          }
+                        });
+                        _saveData();
+                        if (!exists) _syncWifiDownloads();
+                        setSheetState(() {});
+                      },
+                    );
+                  }),
+                  ListTile(
+                    leading: const Icon(Icons.add_circle_outline, color: Colors.white),
+                    title: const Text('Yeni grup / liste oluştur'),
+                    onTap: () {
+                      Navigator.pop(context);
+                      _showCreatePlaylistDialog(autoAddSong: song);
+                    },
+                  ),
+                ],
+              ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -682,6 +930,24 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
+  Widget _songThumb(String url, {double size = 52}) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(6),
+      child: Image.network(
+        url,
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => Container(
+          width: size,
+          height: size,
+          color: const Color(0xFF262626),
+          child: const Icon(Icons.music_note, color: Colors.white54),
+        ),
+      ),
+    );
+  }
+
   void _openFullPlayer() {
     if (_currentSong == null) return;
     showModalBottomSheet(
@@ -693,6 +959,9 @@ class _MainShellState extends State<MainShell> {
           _modalSetter = setModalState;
           final song = _currentSong!;
           final maxSec = _durationSec > 0 ? _durationSec.toDouble() : 1.0;
+          final downloaded = _isDownloaded(song.id);
+          final downloading = _downloadingIds.contains(song.id);
+
           return SafeArea(
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
@@ -705,7 +974,10 @@ class _MainShellState extends State<MainShell> {
                         icon: const Icon(Icons.keyboard_arrow_down, size: 32),
                         onPressed: () => Navigator.pop(context),
                       ),
-                      const Text('BatoMuzik', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                      Text(
+                        _isPlayingOffline ? 'BatoMuzik • Çevrimdışı' : 'BatoMuzik',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                      ),
                       IconButton(
                         icon: const Icon(Icons.more_vert),
                         onPressed: () => _showAddToPlaylistSheet(song),
@@ -715,7 +987,18 @@ class _MainShellState extends State<MainShell> {
                   const Spacer(),
                   ClipRRect(
                     borderRadius: BorderRadius.circular(14),
-                    child: Image.network(song.thumb, width: 310, height: 310, fit: BoxFit.cover),
+                    child: Image.network(
+                      song.thumb,
+                      width: 310,
+                      height: 310,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => Container(
+                        width: 310,
+                        height: 310,
+                        color: const Color(0xFF262626),
+                        child: const Icon(Icons.music_note, size: 96, color: Colors.white38),
+                      ),
+                    ),
                   ),
                   const SizedBox(height: 28),
                   Align(
@@ -749,6 +1032,17 @@ class _MainShellState extends State<MainShell> {
                           icon: Icons.playlist_add,
                           label: 'Ekle',
                           onTap: () => _showAddToPlaylistSheet(song),
+                        ),
+                        const SizedBox(width: 10),
+                        _playerActionPill(
+                          icon: downloaded ? Icons.download_done : Icons.download,
+                          label: downloaded ? 'İndirildi' : (downloading ? 'İndiriliyor...' : 'İndir'),
+                          active: downloaded,
+                          onTap: () {
+                            if (!downloaded && !downloading) {
+                              _downloadSingleSong(song, showFeedback: true);
+                            }
+                          },
                         ),
                         const SizedBox(width: 10),
                         _playerActionPill(
@@ -861,7 +1155,7 @@ class _MainShellState extends State<MainShell> {
     return '$m:$s';
   }
 
-  void _openPlaylistDetail(String title, List<Song> songs, {bool canRemove = true}) {
+  void _openPlaylistDetail(String title, List<Song> songs, {bool isDownloads = false}) {
     Navigator.push(
       context,
       MaterialPageRoute(
@@ -869,11 +1163,13 @@ class _MainShellState extends State<MainShell> {
           builder: (ctx, setInner) => Scaffold(
             appBar: AppBar(title: Text(title)),
             body: songs.isEmpty
-                ? const Center(
+                ? Center(
                     child: Text(
-                      'Bu listede henüz şarkı yok.\nAra sekmesinden şarkı ekleyebilirsin.',
+                      isDownloads
+                          ? 'Henüz indirilen şarkı yok.\nWi-Fi\'ye bağlıyken kitaplıktaki şarkılar otomatik indirilir.'
+                          : 'Bu listede henüz şarkı yok.\nAra sekmesinden şarkı ekleyebilirsin.',
                       textAlign: TextAlign.center,
-                      style: TextStyle(color: Colors.white54),
+                      style: const TextStyle(color: Colors.white54),
                     ),
                   )
                 : Column(
@@ -922,24 +1218,34 @@ class _MainShellState extends State<MainShell> {
                           itemCount: songs.length,
                           itemBuilder: (_, i) {
                             final s = songs[i];
+                            final dl = _isDownloaded(s.id);
                             return ListTile(
-                              leading: ClipRRect(
-                                borderRadius: BorderRadius.circular(6),
-                                child: Image.network(s.thumb, width: 52, height: 52, fit: BoxFit.cover),
-                              ),
+                              leading: _songThumb(s.thumb, size: 52),
                               title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                              subtitle: Text(s.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              subtitle: Row(
+                                children: [
+                                  if (dl) ...[
+                                    const Icon(Icons.download_done, size: 14, color: Colors.greenAccent),
+                                    const SizedBox(width: 4),
+                                  ],
+                                  Expanded(
+                                    child: Text(s.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  ),
+                                ],
+                              ),
                               onTap: () => _playQueue(songs, i),
-                              trailing: canRemove
-                                  ? IconButton(
-                                      icon: const Icon(Icons.delete_outline, color: Colors.white54),
-                                      onPressed: () {
-                                        setState(() => songs.removeAt(i));
-                                        setInner(() {});
-                                        _saveData();
-                                      },
-                                    )
-                                  : null,
+                              trailing: IconButton(
+                                icon: const Icon(Icons.delete_outline, color: Colors.white54),
+                                onPressed: () {
+                                  if (isDownloads) {
+                                    _deleteDownload(s);
+                                  } else {
+                                    setState(() => songs.removeAt(i));
+                                    _saveData();
+                                  }
+                                  setInner(() {});
+                                },
+                              ),
                             );
                           },
                         ),
@@ -1055,7 +1361,15 @@ class _MainShellState extends State<MainShell> {
                       Expanded(
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(8),
-                          child: Image.network(s.thumb, width: double.infinity, fit: BoxFit.cover),
+                          child: Image.network(
+                            s.thumb,
+                            width: double.infinity,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, __, ___) => Container(
+                              color: const Color(0xFF262626),
+                              child: const Center(child: Icon(Icons.music_note, color: Colors.white54)),
+                            ),
+                          ),
                         ),
                       ),
                       const SizedBox(height: 4),
@@ -1075,10 +1389,7 @@ class _MainShellState extends State<MainShell> {
               final s = entry.value;
               return ListTile(
                 contentPadding: EdgeInsets.zero,
-                leading: ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: Image.network(s.thumb, width: 52, height: 52, fit: BoxFit.cover),
-                ),
+                leading: _songThumb(s.thumb, size: 52),
                 title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                 subtitle: Text(s.artist, maxLines: 1, overflow: TextOverflow.ellipsis,
                     style: const TextStyle(color: Colors.white60, fontSize: 13)),
@@ -1170,10 +1481,7 @@ class _MainShellState extends State<MainShell> {
                 itemBuilder: (_, i) {
                   final s = _searchResults[i];
                   return ListTile(
-                    leading: ClipRRect(
-                      borderRadius: BorderRadius.circular(6),
-                      child: Image.network(s.thumb, width: 54, height: 54, fit: BoxFit.cover),
-                    ),
+                    leading: _songThumb(s.thumb, size: 54),
                     title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                     subtitle: Text(
                       '${s.artist} • ${_fmt(Duration(seconds: s.durationSec))}',
@@ -1241,8 +1549,52 @@ class _MainShellState extends State<MainShell> {
           ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              const Text('Kitaplık', style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Kitaplık', style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
+                  if (_downloadingIds.isNotEmpty)
+                    Row(
+                      children: const [
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.greenAccent),
+                        ),
+                        SizedBox(width: 6),
+                        Text('İndiriliyor...', style: TextStyle(color: Colors.greenAccent, fontSize: 12)),
+                      ],
+                    ),
+                ],
+              ),
               const SizedBox(height: 20),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Container(
+                  width: 54,
+                  height: 54,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(6),
+                    gradient: const LinearGradient(colors: [Color(0xFF00B09B), Color(0xFF96C93D)]),
+                  ),
+                  child: const Icon(Icons.download_done, color: Colors.white),
+                ),
+                title: const Text('İndirilenler', style: TextStyle(fontWeight: FontWeight.w600)),
+                subtitle: Text('İnternetsiz çal • ${_downloadedSongs.length} parça',
+                    style: const TextStyle(color: Colors.white60)),
+                onTap: () => _openPlaylistDetail('İndirilenler', _downloadedSongs, isDownloads: true),
+                trailing: IconButton(
+                  icon: const Icon(Icons.sync, color: Colors.white70),
+                  tooltip: 'Wi-Fi ile indir',
+                  onPressed: () {
+                    _syncWifiDownloads();
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Wi-Fi bağlantısı kontrol ediliyor...')),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 8),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: Container(
@@ -1273,10 +1625,7 @@ class _MainShellState extends State<MainShell> {
                       borderRadius: BorderRadius.circular(6),
                     ),
                     child: pl.songs.isNotEmpty
-                        ? ClipRRect(
-                            borderRadius: BorderRadius.circular(6),
-                            child: Image.network(pl.songs.first.thumb, fit: BoxFit.cover),
-                          )
+                        ? _songThumb(pl.songs.first.thumb, size: 54)
                         : const Icon(Icons.queue_music, color: Colors.white54),
                   ),
                   title: Text(pl.name, style: const TextStyle(fontWeight: FontWeight.w600)),
@@ -1323,10 +1672,7 @@ class _MainShellState extends State<MainShell> {
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: Row(
           children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: Image.network(song.thumb, width: 46, height: 46, fit: BoxFit.cover),
-            ),
+            _songThumb(song.thumb, size: 46),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -1335,8 +1681,12 @@ class _MainShellState extends State<MainShell> {
                 children: [
                   Text(song.title, maxLines: 1, overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontWeight: FontWeight.w600)),
-                  Text(song.artist, maxLines: 1, overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                  Text(
+                    _isPlayingOffline ? '${song.artist} • Çevrimdışı' : song.artist,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: Colors.white70),
+                  ),
                 ],
               ),
             ),
