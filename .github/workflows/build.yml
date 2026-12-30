@@ -20,7 +20,7 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Android projesini olustur (WebView Liste Aktarma + Album Kapagi + Indirme)
+      - name: Android projesini olustur (Indirme + Tam Liste Aktarma + Album Kapagi)
         run: |
           cp pubspec.yaml pubspec.yaml.bak
           cp lib/main.dart lib/main.dart.bak
@@ -259,7 +259,7 @@ jobs:
           }
           EOF
 
-          # MainActivity.kt: WebView Oynatici + Indirme + Oturumlu WebView Liste Aktarma
+          # MainActivity.kt: WebView Oynatici + Duzeltilmis Indirme + Tam Liste Aktarma
           cat << 'EOF' > "$MAIN_KT"
           package com.ali.ytm_player
 
@@ -318,6 +318,8 @@ jobs:
 
               private val mobileUserAgent =
                   "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+              private val desktopUserAgent =
+                  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
               private val adAndHeavyBlocks = listOf(
                   "doubleclick.net",
@@ -514,11 +516,11 @@ jobs:
                   val wv = WebView(this).apply {
                       alpha = 0.01f
                       translationX = -7000f
-                      layoutParams = FrameLayout.LayoutParams(dp(360), dp(640))
+                      layoutParams = FrameLayout.LayoutParams(dp(1080), dp(1920))
                       settings.javaScriptEnabled = true
                       settings.domStorageEnabled = true
                       settings.loadsImagesAutomatically = false
-                      settings.userAgentString = mobileUserAgent
+                      settings.userAgentString = desktopUserAgent
                   }
 
                   val cm = CookieManager.getInstance()
@@ -544,99 +546,96 @@ jobs:
                                   if (Array.isArray(obj.runs)) return obj.runs.map(function(r){ return r.text || ''; }).join('');
                                   return '';
                                 }
-                                function tryScrape() {
-                                  try {
-                                    var songs = [];
-                                    var seen = {};
-                                    var plTitle = (document.title || '').replace(' - YouTube', '').trim();
+                                function collectAll() {
+                                  var songs = [];
+                                  var seen = {};
+                                  var plTitle = (document.title || '').replace(' - YouTube', '').trim();
 
-                                    if (window.ytInitialData) {
-                                      var data = window.ytInitialData;
-                                      try {
-                                        var metaTitle = data.metadata && data.metadata.playlistMetadataRenderer && data.metadata.playlistMetadataRenderer.title;
-                                        if (metaTitle) plTitle = metaTitle;
-                                      } catch(e) {}
+                                  // 1. Desktop DOM (ytd-playlist-video-renderer) - kaydirilan tum sarkilari alir
+                                  var domItems = document.querySelectorAll('ytd-playlist-video-renderer');
+                                  for (var i = 0; i < domItems.length; i++) {
+                                    var el = domItems[i];
+                                    var a = el.querySelector('a#video-title');
+                                    if (!a) continue;
+                                    var href = a.getAttribute('href') || '';
+                                    var m = href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+                                    if (m && !seen[m[1]]) {
+                                      var title = (a.getAttribute('title') || a.innerText || '').trim();
+                                      if (!title || /^\d+:\d+$/.test(title)) continue;
+                                      var ch = el.querySelector('#channel-name a, ytd-channel-name a, #byline-container a');
+                                      var artist = ch ? (ch.innerText || '').trim() : 'YouTube';
+                                      seen[m[1]] = true;
+                                      songs.push({
+                                        id: m[1],
+                                        title: title,
+                                        artist: artist || 'YouTube',
+                                        thumb: 'https://i.ytimg.com/vi/' + m[1] + '/hqdefault.jpg',
+                                        durationSec: 0
+                                      });
+                                    }
+                                  }
 
-                                      function walk(node) {
-                                        if (!node || typeof node !== 'object') return;
-                                        if (node.playlistVideoRenderer && node.playlistVideoRenderer.videoId) {
-                                          var r = node.playlistVideoRenderer;
-                                          var vid = r.videoId;
-                                          if (!seen[vid]) {
+                                  // 2. ytInitialData (yedek ve eksik kalanlar icin)
+                                  if (window.ytInitialData) {
+                                    try {
+                                      var metaTitle = window.ytInitialData.metadata &&
+                                        window.ytInitialData.metadata.playlistMetadataRenderer &&
+                                        window.ytInitialData.metadata.playlistMetadataRenderer.title;
+                                      if (metaTitle) plTitle = metaTitle;
+                                    } catch(e) {}
+
+                                    function walk(node) {
+                                      if (!node || typeof node !== 'object') return;
+                                      if (node.playlistVideoRenderer && node.playlistVideoRenderer.videoId) {
+                                        var r = node.playlistVideoRenderer;
+                                        var vid = r.videoId;
+                                        if (!seen[vid]) {
+                                          var t = readText(r.title).trim();
+                                          if (t && !/^\d+:\d+$/.test(t)) {
                                             seen[vid] = true;
                                             songs.push({
                                               id: vid,
-                                              title: readText(r.title) || 'Bilinmeyen Parça',
-                                              artist: readText(r.shortBylineText) || 'YouTube',
+                                              title: t,
+                                              artist: readText(r.shortBylineText).trim() || 'YouTube',
                                               thumb: 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg',
                                               durationSec: parseInt(r.lengthSeconds || '0', 10) || 0
                                             });
                                           }
                                         }
-                                        if (node.playlistPanelVideoRenderer && node.playlistPanelVideoRenderer.videoId) {
-                                          var p = node.playlistPanelVideoRenderer;
-                                          var pvid = p.videoId;
-                                          if (!seen[pvid]) {
-                                            seen[pvid] = true;
-                                            songs.push({
-                                              id: pvid,
-                                              title: readText(p.title) || 'Bilinmeyen Parça',
-                                              artist: readText(p.shortBylineText) || 'YouTube',
-                                              thumb: 'https://i.ytimg.com/vi/' + pvid + '/hqdefault.jpg',
-                                              durationSec: 0
-                                            });
-                                          }
-                                        }
-                                        if (Array.isArray(node)) {
-                                          for (var i = 0; i < node.length; i++) walk(node[i]);
-                                        } else {
-                                          var keys = Object.keys(node);
-                                          for (var j = 0; j < keys.length; j++) walk(node[keys[j]]);
-                                        }
                                       }
-                                      walk(data);
-                                    }
-
-                                    // Yedek: DOM uzerinden sarki linklerini topla
-                                    if (songs.length === 0) {
-                                      var links = document.querySelectorAll('a[href*="/watch?v="]');
-                                      for (var k = 0; k < links.length; k++) {
-                                        var href = links[k].getAttribute('href') || '';
-                                        var m = href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-                                        if (m && !seen[m[1]]) {
-                                          var txt = (links[k].innerText || links[k].getAttribute('title') || '').trim();
-                                          if (txt.length > 1) {
-                                            seen[m[1]] = true;
-                                            var lines = txt.split('\n').map(function(s){ return s.trim(); }).filter(Boolean);
-                                            songs.push({
-                                              id: m[1],
-                                              title: lines[0] || 'Bilinmeyen Parça',
-                                              artist: lines[1] || 'YouTube',
-                                              thumb: 'https://i.ytimg.com/vi/' + m[1] + '/hqdefault.jpg',
-                                              durationSec: 0
-                                            });
-                                          }
-                                        }
+                                      if (Array.isArray(node)) {
+                                        for (var k = 0; k < node.length; k++) walk(node[k]);
+                                      } else {
+                                        var keys = Object.keys(node);
+                                        for (var j = 0; j < keys.length; j++) walk(node[keys[j]]);
                                       }
                                     }
+                                    walk(window.ytInitialData);
+                                  }
 
-                                    if (songs.length > 0) {
-                                      BatoPlaylist.onPlaylistData(JSON.stringify({
-                                        title: plTitle || 'YouTube Listesi',
-                                        songs: songs
-                                      }));
-                                      return true;
+                                  return { title: plTitle || 'YouTube Listesi', songs: songs };
+                                }
+
+                                var lastCount = 0;
+                                var stableTicks = 0;
+                                var ticks = 0;
+                                var timer = setInterval(function() {
+                                  ticks++;
+                                  window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight);
+                                  var res = collectAll();
+                                  if (res.songs.length > 0 && res.songs.length === lastCount) {
+                                    stableTicks++;
+                                  } else {
+                                    lastCount = res.songs.length;
+                                    stableTicks = 0;
+                                  }
+                                  if ((res.songs.length > 0 && stableTicks >= 3) || ticks >= 18) {
+                                    clearInterval(timer);
+                                    if (res.songs.length > 0) {
+                                      BatoPlaylist.onPlaylistData(JSON.stringify(res));
                                     }
-                                  } catch(e) {}
-                                  return false;
-                                }
-                                if (!tryScrape()) {
-                                  var count = 0;
-                                  var t = setInterval(function() {
-                                    count++;
-                                    if (tryScrape() || count > 22) clearInterval(t);
-                                  }, 500);
-                                }
+                                  }
+                                }, 700);
                               })();
                           """.trimIndent()
                           view?.evaluateJavascript(js, null)
@@ -650,9 +649,9 @@ jobs:
                       finishError("Liste zaman aşımına uğradı veya boş.")
                   }
                   plTimeout = timeout
-                  mainHandler.postDelayed(timeout, 15000)
+                  mainHandler.postDelayed(timeout, 20000)
 
-                  wv.loadUrl("https://m.youtube.com/playlist?list=$playlistId")
+                  wv.loadUrl("https://www.youtube.com/playlist?list=$playlistId")
               }
 
               private fun checkWifiConnected(): Boolean {
@@ -702,7 +701,7 @@ jobs:
                   return try {
                       val uri = Uri.parse(rawUrl)
                       val builder = uri.buildUpon().clearQuery()
-                      val skipKeys = setOf("range", "rn", "rbuf")
+                      val skipKeys = setOf("range", "rn", "rbuf", "ump", "srfvp", "alr")
                       for (name in uri.queryParameterNames) {
                           if (name !in skipKeys) {
                               val value = uri.getQueryParameter(name)
@@ -728,54 +727,68 @@ jobs:
                       }
                   }
 
-                  fun startHttpDownload(streamUrl: String) {
-                      mainHandler.post { cleanupDlWebView() }
+                  fun tryDownloadUrl(streamUrl: String, extraHeaders: Map<String, String>?, useRange: Boolean): Pair<Boolean, String?> {
                       val cookies = CookieManager.getInstance().getCookie("https://m.youtube.com") ?: ""
-                      downloadExecutor.execute {
-                          var err: String? = "İndirme tamamlanamadı"
-                          val tmpFile = File("$filePath.tmp")
-                          try {
-                              val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
-                                  requestMethod = "GET"
-                                  instanceFollowRedirects = true
-                                  connectTimeout = 15000
-                                  readTimeout = 45000
-                                  setRequestProperty("User-Agent", mobileUserAgent)
-                                  setRequestProperty("Referer", "https://m.youtube.com/")
-                                  setRequestProperty("Origin", "https://m.youtube.com")
-                                  setRequestProperty("Range", "bytes=0-")
-                                  if (cookies.isNotEmpty()) setRequestProperty("Cookie", cookies)
+                      val tmpFile = File("$filePath.tmp")
+                      return try {
+                          val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                              requestMethod = "GET"
+                              instanceFollowRedirects = true
+                              connectTimeout = 15000
+                              readTimeout = 45000
+                              setRequestProperty("User-Agent", mobileUserAgent)
+                              setRequestProperty("Referer", "https://m.youtube.com/")
+                              setRequestProperty("Origin", "https://m.youtube.com")
+                              if (useRange) setRequestProperty("Range", "bytes=0-")
+                              extraHeaders?.forEach { (k, v) ->
+                                  if (!k.equals("Range", ignoreCase = true) && !k.equals("Host", ignoreCase = true)) {
+                                      setRequestProperty(k, v)
+                                  }
                               }
-                              val code = conn.responseCode
-                              if (code in 200..299) {
-                                  tmpFile.parentFile?.mkdirs()
-                                  conn.inputStream.use { input ->
-                                      FileOutputStream(tmpFile).use { output ->
-                                          val buf = ByteArray(32768)
-                                          var read: Int
-                                          while (input.read(buf).also { read = it } != -1) {
-                                              output.write(buf, 0, read)
-                                          }
+                              if (cookies.isNotEmpty()) setRequestProperty("Cookie", cookies)
+                          }
+                          val code = conn.responseCode
+                          if (code in 200..299) {
+                              tmpFile.parentFile?.mkdirs()
+                              conn.inputStream.use { input ->
+                                  FileOutputStream(tmpFile).use { output ->
+                                      val buf = ByteArray(32768)
+                                      var read: Int
+                                      while (input.read(buf).also { read = it } != -1) {
+                                          output.write(buf, 0, read)
                                       }
                                   }
-                                  if (tmpFile.exists() && tmpFile.length() > 15000) {
-                                      val target = File(filePath)
-                                      if (target.exists()) target.delete()
-                                      tmpFile.renameTo(target)
-                                      err = null
-                                  } else {
-                                      tmpFile.delete()
-                                      err = "Dosya boş indi"
-                                  }
-                              } else {
-                                  err = "Sunucu hatası ($code)"
                               }
                               conn.disconnect()
-                          } catch (e: Throwable) {
-                              try { tmpFile.delete() } catch (_: Throwable) {}
-                              err = e.message ?: "Bağlantı hatası"
+                              if (tmpFile.exists() && tmpFile.length() > 15000) {
+                                  val target = File(filePath)
+                                  if (target.exists()) target.delete()
+                                  tmpFile.renameTo(target)
+                                  true to null
+                              } else {
+                                  tmpFile.delete()
+                                  false to "Dosya boş indi"
+                              }
+                          } else {
+                              conn.disconnect()
+                              false to "Sunucu hatası ($code)"
                           }
-                          finish(err)
+                      } catch (e: Throwable) {
+                          try { tmpFile.delete() } catch (_: Throwable) {}
+                          false to (e.message ?: "Bağlantı hatası")
+                      }
+                  }
+
+                  fun startHttpDownload(streamUrl: String, extraHeaders: Map<String, String>? = null) {
+                      mainHandler.post { cleanupDlWebView() }
+                      downloadExecutor.execute {
+                          var (ok, err) = tryDownloadUrl(streamUrl, extraHeaders, true)
+                          if (!ok) {
+                              val retry = tryDownloadUrl(streamUrl, extraHeaders, false)
+                              ok = retry.first
+                              err = retry.second
+                          }
+                          finish(if (ok) null else err)
                       }
                   }
 
@@ -800,7 +813,7 @@ jobs:
                       @JavascriptInterface
                       fun onDlUrl(url: String) {
                           if (url.startsWith("http") && urlFound.compareAndSet(false, true)) {
-                              startHttpDownload(url)
+                              startHttpDownload(cleanStreamUrl(url))
                           }
                       }
                   }, "BatoDl")
@@ -841,8 +854,8 @@ jobs:
                                   var c = 0;
                                   var t = setInterval(function() {
                                     c++;
-                                    if (tryGet() || c > 20) clearInterval(t);
-                                  }, 500);
+                                    if (tryGet() || c > 24) clearInterval(t);
+                                  }, 450);
                                 }
                               })();
                           """.trimIndent()
@@ -856,7 +869,7 @@ jobs:
                           val url = request?.url?.toString() ?: return null
                           val lower = url.lowercase()
                           if (lower.contains("googlevideo.com/videoplayback") &&
-                              !lower.contains("oad=") && !lower.contains("adformat=") && !lower.contains("ump=1")
+                              !lower.contains("oad=") && !lower.contains("adformat=")
                           ) {
                               val isAudio = lower.contains("mime=audio") ||
                                   lower.contains("mime%3daudio") ||
@@ -866,7 +879,7 @@ jobs:
                                   lower.contains("itag=250") ||
                                   lower.contains("itag=249")
                               if (isAudio && urlFound.compareAndSet(false, true)) {
-                                  startHttpDownload(cleanStreamUrl(url))
+                                  startHttpDownload(cleanStreamUrl(url), request.requestHeaders)
                               }
                           }
                           return super.shouldInterceptRequest(view, request)
