@@ -443,37 +443,151 @@ class _MainShellState extends State<MainShell> {
     _saveData();
   }
 
+  String _extractPlaylistId(String input) {
+    final trimmed = input.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null && uri.queryParameters['list'] != null) {
+      return uri.queryParameters['list']!;
+    }
+    final match = RegExp(r'[?&]list=([a-zA-Z0-9_-]+)').firstMatch(trimmed);
+    if (match != null) return match.group(1)!;
+    return trimmed;
+  }
+
+  String _readYtText(dynamic obj) {
+    if (obj is Map) {
+      if (obj['simpleText'] != null) return obj['simpleText'].toString();
+      if (obj['runs'] is List) {
+        return (obj['runs'] as List)
+            .map((e) => (e is Map && e['text'] != null) ? e['text'].toString() : '')
+            .join();
+      }
+    }
+    return '';
+  }
+
+  void _collectPlaylistRenderers(dynamic node, List<Song> out, Set<String> seen) {
+    if (node is Map) {
+      if (node.containsKey('playlistVideoRenderer') && node['playlistVideoRenderer'] is Map) {
+        final r = node['playlistVideoRenderer'] as Map;
+        final vid = r['videoId']?.toString() ?? '';
+        if (vid.isNotEmpty && seen.add(vid)) {
+          final title = _readYtText(r['title']);
+          final artist = _readYtText(r['shortBylineText']);
+          final dur = int.tryParse(r['lengthSeconds']?.toString() ?? '') ?? 0;
+          out.add(Song(
+            id: vid,
+            title: title.isNotEmpty ? title : 'Bilinmeyen Parça',
+            artist: artist.isNotEmpty ? artist : 'YouTube',
+            thumb: 'https://i.ytimg.com/vi/$vid/hqdefault.jpg',
+            durationSec: dur,
+          ));
+        }
+      }
+      for (final v in node.values) {
+        _collectPlaylistRenderers(v, out, seen);
+      }
+    } else if (node is List) {
+      for (final item in node) {
+        _collectPlaylistRenderers(item, out, seen);
+      }
+    }
+  }
+
+  Future<UserPlaylist> _fetchPlaylistViaHtml(String playlistId) async {
+    final uri = Uri.parse('https://www.youtube.com/playlist?list=$playlistId&hl=tr');
+    final res = await http.get(
+      uri,
+      headers: const {
+        'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8',
+      },
+    ).timeout(const Duration(seconds: 12));
+
+    if (res.statusCode != 200) {
+      throw Exception('YouTube sayfası açılamadı (${res.statusCode})');
+    }
+
+    final html = utf8.decode(res.bodyBytes, allowMalformed: true);
+    String? jsonStr;
+    final patterns = [
+      RegExp(r'var ytInitialData = (\{.*?\});</script>', dotAll: true),
+      RegExp(r'window\["ytInitialData"\] = (\{.*?\});', dotAll: true),
+    ];
+    for (final p in patterns) {
+      final m = p.firstMatch(html);
+      if (m != null) {
+        jsonStr = m.group(1);
+        break;
+      }
+    }
+    if (jsonStr == null) {
+      throw Exception('Liste verisi okunamadı');
+    }
+
+    final data = jsonDecode(jsonStr);
+    String plTitle = 'YouTube Listesi';
+    try {
+      final t = data['metadata']?['playlistMetadataRenderer']?['title']?.toString();
+      if (t != null && t.trim().isNotEmpty) plTitle = t.trim();
+    } catch (_) {}
+
+    final songs = <Song>[];
+    final seen = <String>{};
+    _collectPlaylistRenderers(data, songs, seen);
+
+    return UserPlaylist(name: plTitle, songs: songs);
+  }
+
   Future<void> _importYoutubePlaylist(String urlOrId) async {
-    final input = urlOrId.trim();
-    if (input.isEmpty) return;
+    final playlistId = _extractPlaylistId(urlOrId);
+    if (playlistId.isEmpty) return;
 
     setState(() => _isImportingPlaylist = true);
     try {
-      final plInfo = await _yt.playlists.get(input);
-      final videos = await _yt.playlists.getVideos(plInfo.id).toList();
-      final importedSongs = videos
-          .map((v) => Song(
-                id: v.id.value,
-                title: v.title,
-                artist: v.author,
-                thumb: v.thumbnails.highResUrl,
-                durationSec: v.duration?.inSeconds ?? 0,
-              ))
-          .toList();
+      String plTitle = 'YouTube Listesi';
+      List<Song> importedSongs = [];
+
+      // 1. Yontem: youtube_explode_dart (temiz liste ID ile)
+      try {
+        final plInfo = await _yt.playlists.get(playlistId).timeout(const Duration(seconds: 10));
+        plTitle = plInfo.title;
+        final videos = await _yt.playlists
+            .getVideos(plInfo.id)
+            .toList()
+            .timeout(const Duration(seconds: 12));
+        importedSongs = videos
+            .map((v) => Song(
+                  id: v.id.value,
+                  title: v.title,
+                  artist: v.author,
+                  thumb: v.thumbnails.highResUrl,
+                  durationSec: v.duration?.inSeconds ?? 0,
+                ))
+            .toList();
+      } catch (_) {}
+
+      // 2. Yontem: Dogrudan YouTube HTML/JSON okuyucu (yedek)
+      if (importedSongs.isEmpty) {
+        final htmlPl = await _fetchPlaylistViaHtml(playlistId);
+        plTitle = htmlPl.name;
+        importedSongs = htmlPl.songs;
+      }
 
       if (importedSongs.isEmpty) {
-        throw Exception('Liste boş veya gizli (Herkese açık / Liste dışı yapın)');
+        throw Exception('Liste boş veya erişilemiyor.');
       }
 
       if (mounted) {
         setState(() {
-          _playlists.insert(0, UserPlaylist(name: plInfo.title, songs: importedSongs));
+          _playlists.insert(0, UserPlaylist(name: plTitle, songs: importedSongs));
           _isImportingPlaylist = false;
         });
         _saveData();
         _syncWifiDownloads();
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('"${plInfo.title}" (${importedSongs.length} parça) aktarıldı!')),
+          SnackBar(content: Text('"$plTitle" (${importedSongs.length} parça) aktarıldı!')),
         );
       }
     } catch (e) {
