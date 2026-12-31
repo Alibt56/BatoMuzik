@@ -415,13 +415,58 @@ class _MainShellState extends State<MainShell> {
     _modalSetter?.call(() {});
 
     String? errorMsg;
+    final filePath = _localFilePath(song.id);
+    final tmpFile = File('$filePath.tmp');
+
     try {
-      errorMsg = await _playerChannel.invokeMethod<String>('downloadAudio', {
-        'videoId': song.id,
-        'filePath': _localFilePath(song.id),
-      });
+      final manifest = await _yt.videos.streamsClient
+          .getManifest(song.id)
+          .timeout(const Duration(seconds: 20));
+
+      final audioStreams = manifest.audioOnly;
+      if (audioStreams.isEmpty) {
+        throw Exception('Ses akışı bulunamadı');
+      }
+
+      final mp4Audios = audioStreams.where((s) => s.container.name.toLowerCase() == 'mp4');
+      final audioStream = mp4Audios.isNotEmpty
+          ? mp4Audios.withHighestBitrate()
+          : audioStreams.withHighestBitrate();
+
+      final stream = _yt.videos.streamsClient.get(audioStream);
+      final sink = tmpFile.openWrite();
+      await for (final chunk in stream) {
+        sink.add(chunk);
+      }
+      await sink.flush();
+      await sink.close();
+
+      if (tmpFile.existsSync() && tmpFile.lengthSync() > 15000) {
+        final target = File(filePath);
+        if (target.existsSync()) target.deleteSync();
+        tmpFile.renameSync(filePath);
+        errorMsg = null;
+      } else {
+        if (tmpFile.existsSync()) tmpFile.deleteSync();
+        errorMsg = 'Dosya boş indi';
+      }
     } catch (e) {
+      if (tmpFile.existsSync()) {
+        try {
+          tmpFile.deleteSync();
+        } catch (_) {}
+      }
       errorMsg = e.toString();
+    }
+
+    if (errorMsg != null) {
+      try {
+        final nativeErr = await _playerChannel.invokeMethod<String>('downloadAudio', {
+          'videoId': song.id,
+          'filePath': filePath,
+        });
+        if (nativeErr == null) errorMsg = null;
+      } catch (_) {}
     }
 
     final ok = errorMsg == null;
@@ -1187,7 +1232,7 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
-  Future<List<Map<String, String>>> _fetchComments(Song song) async {
+  Future<List>> _fetchComments(Song song) async {
     try {
       final video = await _yt.videos.get(song.id).timeout(const Duration(seconds: 8));
       final comments = await _yt.videos.comments.getComments(video).timeout(const Duration(seconds: 10));
@@ -1231,7 +1276,7 @@ class _MainShellState extends State<MainShell> {
             ),
             const Divider(color: Colors.white12, height: 1),
             Expanded(
-              child: FutureBuilder<List<Map<String, String>>>(
+              child: FutureBuilder<List>>(
                 future: _fetchComments(song),
                 builder: (_, snap) {
                   if (snap.connectionState == ConnectionState.waiting) {
