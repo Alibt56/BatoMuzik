@@ -1,0 +1,1251 @@
+name: BatoMuzik APK Derle
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Android projesini olustur (Indirme + Tam Liste Aktarma + Album Kapagi)
+        run: |
+          cp pubspec.yaml pubspec.yaml.bak
+          cp lib/main.dart lib/main.dart.bak
+          flutter create --platforms=android --org com.ali --project-name ytm_player .
+          mv pubspec.yaml.bak pubspec.yaml
+          mv lib/main.dart.bak lib/main.dart
+
+          MAIN_KT=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
+          MAIN_DIR=$(dirname "$MAIN_KT")
+
+          # Album kapakli, kilit ekrani ve bildirim paneli kontrollu arka plan servisi
+          cat << 'EOF' > "$MAIN_DIR/MusicForegroundService.kt"
+          package com.ali.ytm_player
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.media.MediaMetadata
+          import android.media.session.MediaSession
+          import android.media.session.PlaybackState
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.concurrent.Executors
+
+          class MusicForegroundService : Service() {
+              companion object {
+                  const val ACTION_UPDATE = "com.ali.ytm_player.ACTION_UPDATE"
+                  const val ACTION_PLAY_PAUSE = "com.ali.ytm_player.ACTION_PLAY_PAUSE"
+                  const val ACTION_NEXT = "com.ali.ytm_player.ACTION_NEXT"
+                  const val ACTION_PREV = "com.ali.ytm_player.ACTION_PREV"
+
+                  var onAction: ((String) -> Unit)? = null
+              }
+
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private val artExecutor = Executors.newSingleThreadExecutor()
+              private var wakeLock: PowerManager.WakeLock? = null
+              private var mediaSession: MediaSession? = null
+              private var currentTitle = "BatoMuzik"
+              private var currentArtist = "Çalınıyor"
+              private var currentThumbUrl = ""
+              private var currentBitmap: Bitmap? = null
+              private var isPlaying = true
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BatoMuzik::PlaybackLock")
+                  wakeLock?.acquire(6 * 60 * 60 * 1000L)
+
+                  mediaSession = MediaSession(this, "BatoMuzikSession").apply {
+                      setCallback(object : MediaSession.Callback() {
+                          override fun onPlay() { onAction?.invoke("play") }
+                          override fun onPause() { onAction?.invoke("pause") }
+                          override fun onSkipToNext() { onAction?.invoke("next") }
+                          override fun onSkipToPrevious() { onAction?.invoke("prev") }
+                      })
+                      isActive = true
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      ACTION_PLAY_PAUSE -> {
+                          onAction?.invoke("toggle")
+                          return START_STICKY
+                      }
+                      ACTION_NEXT -> {
+                          onAction?.invoke("next")
+                          return START_STICKY
+                      }
+                      ACTION_PREV -> {
+                          onAction?.invoke("prev")
+                          return START_STICKY
+                      }
+                  }
+
+                  intent?.getStringExtra("title")?.let { currentTitle = it }
+                  intent?.getStringExtra("artist")?.let { currentArtist = it }
+                  if (intent?.hasExtra("isPlaying") == true) {
+                      isPlaying = intent.getBooleanExtra("isPlaying", true)
+                  }
+
+                  val newThumb = intent?.getStringExtra("thumb") ?: ""
+                  if (newThumb.isNotEmpty() && newThumb != currentThumbUrl) {
+                      currentThumbUrl = newThumb
+                      currentBitmap = null
+                      loadAlbumArt(newThumb)
+                  }
+
+                  updateMediaSession()
+                  startForeground(101, buildNotification())
+                  return START_STICKY
+              }
+
+              private fun loadAlbumArt(urlStr: String) {
+                  artExecutor.execute {
+                      try {
+                          val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                              connectTimeout = 8000
+                              readTimeout = 8000
+                              instanceFollowRedirects = true
+                          }
+                          if (conn.responseCode in 200..299) {
+                              val bmp = BitmapFactory.decodeStream(conn.inputStream)
+                              if (bmp != null && urlStr == currentThumbUrl) {
+                                  currentBitmap = bmp
+                                  mainHandler.post {
+                                      updateMediaSession()
+                                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                                      nm.notify(101, buildNotification())
+                                  }
+                              }
+                          }
+                          conn.disconnect()
+                      } catch (_: Throwable) {
+                      }
+                  }
+              }
+
+              private fun updateMediaSession() {
+                  val session = mediaSession ?: return
+                  val metaBuilder = MediaMetadata.Builder()
+                      .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
+                      .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist)
+                  currentBitmap?.let {
+                      metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it)
+                      metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, it)
+                  }
+                  session.setMetadata(metaBuilder.build())
+
+                  val state = if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+                  val actions = PlaybackState.ACTION_PLAY or
+                      PlaybackState.ACTION_PAUSE or
+                      PlaybackState.ACTION_PLAY_PAUSE or
+                      PlaybackState.ACTION_SKIP_TO_NEXT or
+                      PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                  val playbackState = PlaybackState.Builder()
+                      .setActions(actions)
+                      .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (isPlaying) 1f else 0f)
+                      .build()
+                  session.setPlaybackState(playbackState)
+              }
+
+              private fun servicePendingIntent(action: String, reqCode: Int): PendingIntent {
+                  val intent = Intent(this, MusicForegroundService::class.java).apply {
+                      this.action = action
+                  }
+                  return PendingIntent.getService(
+                      this,
+                      reqCode,
+                      intent,
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+              }
+
+              private fun buildNotification(): Notification {
+                  val channelId = "batomuzik_media_channel"
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          channelId,
+                          "BatoMuzik Oynatıcı",
+                          NotificationManager.IMPORTANCE_LOW
+                      ).apply {
+                          lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                      }
+                      val nm = getSystemService(NotificationManager::class.java)
+                      nm.createNotificationChannel(channel)
+                  }
+
+                  val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+                  val contentPi = PendingIntent.getActivity(
+                      this,
+                      0,
+                      launchIntent,
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+
+                  val prevPi = servicePendingIntent(ACTION_PREV, 1)
+                  val playPausePi = servicePendingIntent(ACTION_PLAY_PAUSE, 2)
+                  val nextPi = servicePendingIntent(ACTION_NEXT, 3)
+
+                  val playPauseIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+                  val playPauseLabel = if (isPlaying) "Duraklat" else "Oynat"
+
+                  val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Notification.Builder(this, channelId)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(this)
+                  }
+
+                  val mediaStyle = Notification.MediaStyle()
+                      .setShowActionsInCompactView(0, 1, 2)
+                  mediaSession?.sessionToken?.let { mediaStyle.setMediaSession(it) }
+
+                  builder
+                      .setContentTitle(currentTitle)
+                      .setContentText(currentArtist)
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentIntent(contentPi)
+                      .setVisibility(Notification.VISIBILITY_PUBLIC)
+                      .setOngoing(isPlaying)
+                      .addAction(android.R.drawable.ic_media_previous, "Önceki", prevPi)
+                      .addAction(playPauseIcon, playPauseLabel, playPausePi)
+                      .addAction(android.R.drawable.ic_media_next, "Sonraki", nextPi)
+                      .setStyle(mediaStyle)
+
+                  currentBitmap?.let { builder.setLargeIcon(it) }
+
+                  return builder.build()
+              }
+
+              override fun onDestroy() {
+                  try {
+                      mediaSession?.isActive = false
+                      mediaSession?.release()
+                      if (wakeLock?.isHeld == true) wakeLock?.release()
+                  } catch (_: Throwable) {
+                  }
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          # MainActivity.kt: WebView Oynatici + Duzeltilmis Indirme + Mobil Tam Liste Aktarma
+          cat << 'EOF' > "$MAIN_KT"
+          package com.ali.ytm_player
+
+          import android.app.Dialog
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.net.ConnectivityManager
+          import android.net.NetworkCapabilities
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.View
+          import android.view.ViewGroup
+          import android.webkit.CookieManager
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebResourceResponse
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.ByteArrayInputStream
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.concurrent.Executors
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          class BackgroundWebView(context: Context) : WebView(context) {
+              override fun onWindowVisibilityChanged(visibility: Int) {
+                  if (visibility != View.GONE) {
+                      super.onWindowVisibilityChanged(View.VISIBLE)
+                  }
+              }
+          }
+
+          class MainActivity : FlutterActivity() {
+              private val CHANNEL = "com.ali.ytm_player/ytdlp"
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private val downloadExecutor = Executors.newSingleThreadExecutor()
+              private var methodChannel: MethodChannel? = null
+              private var playerWebView: BackgroundWebView? = null
+              private var dlWebView: BackgroundWebView? = null
+              private var dlTimeout: Runnable? = null
+              private var plWebView: BackgroundWebView? = null
+              private var plTimeout: Runnable? = null
+
+              private val mobileUserAgent =
+                  "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+              private val adAndHeavyBlocks = listOf(
+                  "doubleclick.net",
+                  "googlesyndication.com",
+                  "googleadservices.com",
+                  "adservice.google",
+                  "pagead",
+                  "/api/stats/ads",
+                  "/ptracking",
+                  "/youtubei/v1/log_event",
+                  "play.google.com/log",
+                  "i.ytimg.com",
+                  "i9.ytimg.com",
+                  "yt3.ggpht.com",
+                  "ggpht.com",
+                  "googleusercontent.com",
+                  "gstatic.com/youtube/img",
+                  ".woff2",
+                  ".woff"
+              )
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+
+                  MusicForegroundService.onAction = { action ->
+                      mainHandler.post {
+                          methodChannel?.invokeMethod("onMediaAction", action)
+                      }
+                  }
+
+                  mainHandler.postDelayed({
+                      try {
+                          val wv = ensurePlayerWebView()
+                          if (wv.url.isNullOrEmpty()) {
+                              wv.loadUrl("https://m.youtube.com")
+                          }
+                      } catch (_: Throwable) {}
+                  }, 500)
+
+                  methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+                  methodChannel?.setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "hasCookies" -> {
+                              val cookies = CookieManager.getInstance().getCookie("https://m.youtube.com") ?: ""
+                              val loggedIn = cookies.contains("SAPISID=") ||
+                                  cookies.contains("SID=") ||
+                                  cookies.contains("LOGIN_INFO=")
+                              result.success(loggedIn)
+                          }
+                          "isWifiConnected" -> {
+                              result.success(checkWifiConnected())
+                          }
+                          "loginYouTube" -> {
+                              runOnUiThread { showYouTubeLoginDialog(result) }
+                          }
+                          "openSongSearch" -> {
+                              runOnUiThread {
+                                  try {
+                                      val intent = Intent("com.google.android.googlequicksearchbox.MUSIC_SEARCH")
+                                      intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                      startActivity(intent)
+                                      result.success(true)
+                                  } catch (_: Throwable) {
+                                      result.success(false)
+                                  }
+                              }
+                          }
+                          "importPlaylist" -> {
+                              val playlistId = call.argument<String>("playlistId") ?: ""
+                              if (playlistId.isEmpty()) {
+                                  result.error("INVALID_ID", "Liste ID boş", null)
+                                  return@setMethodCallHandler
+                              }
+                              runOnUiThread {
+                                  importPlaylistViaWebView(playlistId, result)
+                              }
+                          }
+                          "updateNotification" -> {
+                              val title = call.argument<String>("title") ?: "BatoMuzik"
+                              val artist = call.argument<String>("artist") ?: ""
+                              val thumb = call.argument<String>("thumb") ?: ""
+                              val isPlaying = call.argument<Boolean>("isPlaying") ?: true
+                              runOnUiThread {
+                                  updateBgService(title, artist, thumb, isPlaying)
+                                  result.success(true)
+                              }
+                          }
+                          "playVideo" -> {
+                              val videoId = call.argument<String>("videoId") ?: ""
+                              val title = call.argument<String>("title") ?: "BatoMuzik"
+                              val artist = call.argument<String>("artist") ?: ""
+                              val thumb = call.argument<String>("thumb") ?: ""
+                              if (videoId.isEmpty()) {
+                                  result.error("INVALID_ID", "Video ID bos", null)
+                                  return@setMethodCallHandler
+                              }
+                              runOnUiThread {
+                                  updateBgService(title, artist, thumb, true)
+                                  playInWebView(videoId)
+                                  result.success(true)
+                              }
+                          }
+                          "stopWebView" -> {
+                              runOnUiThread {
+                                  playerWebView?.evaluateJavascript(
+                                      "window.__batoUserPaused = true; var v = document.querySelector('video'); if(v) v.pause();",
+                                      null
+                                  )
+                                  result.success(true)
+                              }
+                          }
+                          "pause" -> {
+                              runOnUiThread {
+                                  playerWebView?.evaluateJavascript(
+                                      "window.__batoUserPaused = true; var v = document.querySelector('video'); if(v) v.pause();",
+                                      null
+                                  )
+                                  result.success(true)
+                              }
+                          }
+                          "resume" -> {
+                              runOnUiThread {
+                                  playerWebView?.evaluateJavascript(
+                                      "window.__batoUserPaused = false; var v = document.querySelector('video'); if(v) { v.muted = false; v.play(); }",
+                                      null
+                                  )
+                                  result.success(true)
+                              }
+                          }
+                          "seekTo" -> {
+                              val sec = call.argument<Int>("seconds") ?: 0
+                              runOnUiThread {
+                                  playerWebView?.evaluateJavascript(
+                                      "var v = document.querySelector('video'); if(v) v.currentTime = $sec;",
+                                      null
+                                  )
+                                  result.success(true)
+                              }
+                          }
+                          "downloadAudio" -> {
+                              val videoId = call.argument<String>("videoId") ?: ""
+                              val filePath = call.argument<String>("filePath") ?: ""
+                              if (videoId.isEmpty() || filePath.isEmpty()) {
+                                  result.success("Geçersiz dosya yolu")
+                                  return@setMethodCallHandler
+                              }
+                              runOnUiThread {
+                                  downloadViaWebView(videoId, filePath, result)
+                              }
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
+              }
+
+              private fun cleanupPlWebView() {
+                  plTimeout?.let { mainHandler.removeCallbacks(it) }
+                  plTimeout = null
+                  plWebView?.let { wv ->
+                      try {
+                          wv.stopLoading()
+                          wv.loadUrl("about:blank")
+                          (wv.parent as? ViewGroup)?.removeView(wv)
+                          wv.destroy()
+                      } catch (_: Throwable) {}
+                  }
+                  plWebView = null
+              }
+
+              private fun importPlaylistViaWebView(playlistId: String, result: MethodChannel.Result) {
+                  cleanupPlWebView()
+                  val replied = AtomicBoolean(false)
+
+                  fun finishSuccess(jsonStr: String) {
+                      if (replied.compareAndSet(false, true)) {
+                          mainHandler.post {
+                              cleanupPlWebView()
+                              result.success(jsonStr)
+                          }
+                      }
+                  }
+
+                  fun finishError(msg: String) {
+                      if (replied.compareAndSet(false, true)) {
+                          mainHandler.post {
+                              cleanupPlWebView()
+                              result.error("PL_ERR", msg, null)
+                          }
+                      }
+                  }
+
+                  val wv = BackgroundWebView(this).apply {
+                      alpha = 0.01f
+                      isClickable = false
+                      isFocusable = false
+                      layoutParams = FrameLayout.LayoutParams(dp(360), dp(640))
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.loadsImagesAutomatically = false
+                      settings.userAgentString = mobileUserAgent
+                      webChromeClient = WebChromeClient()
+                  }
+
+                  val cm = CookieManager.getInstance()
+                  cm.setAcceptCookie(true)
+                  cm.setAcceptThirdPartyCookies(wv, true)
+
+                  wv.addJavascriptInterface(object {
+                      @JavascriptInterface
+                      fun onPlaylistData(jsonStr: String) {
+                          finishSuccess(jsonStr)
+                      }
+                  }, "BatoPlaylist")
+
+                  wv.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          super.onPageFinished(view, url)
+                          val js = """
+                              (function() {
+                                function readText(obj) {
+                                  if (!obj) return '';
+                                  if (typeof obj === 'string') return obj;
+                                  if (obj.simpleText) return obj.simpleText;
+                                  if (Array.isArray(obj.runs)) return obj.runs.map(function(r){ return r.text || ''; }).join('');
+                                  return '';
+                                }
+                                function isBadTitle(t) {
+                                  if (!t || t.length < 2) return true;
+                                  if (/^\d+:\d+(:\d+)?$/.test(t)) return true;
+                                  var low = t.toLowerCase();
+                                  if (low === 'tümünü oynat' || low === 'play all' || low === 'karıştır' || low === 'shuffle') return true;
+                                  return false;
+                                }
+                                function collectAll() {
+                                  var songs = [];
+                                  var seen = {};
+                                  var plTitle = (document.title || '').replace(' - YouTube', '').trim();
+
+                                  // 1. ytInitialData icinden tum olasi mobil/masaustu renderer'lari tara
+                                  if (window.ytInitialData) {
+                                    try {
+                                      var metaTitle = window.ytInitialData.metadata &&
+                                        window.ytInitialData.metadata.playlistMetadataRenderer &&
+                                        window.ytInitialData.metadata.playlistMetadataRenderer.title;
+                                      if (metaTitle) plTitle = metaTitle;
+                                    } catch(e) {}
+
+                                    function walk(node) {
+                                      if (!node || typeof node !== 'object') return;
+                                      var r = node.playlistVideoRenderer ||
+                                              node.playlistPanelVideoRenderer ||
+                                              node.compactVideoRenderer ||
+                                              node.videoWithContextRenderer;
+                                      if (r && r.videoId && !seen[r.videoId]) {
+                                        var t = readText(r.title || r.headline).trim();
+                                        if (!isBadTitle(t)) {
+                                          seen[r.videoId] = true;
+                                          songs.push({
+                                            id: r.videoId,
+                                            title: t,
+                                            artist: readText(r.shortBylineText || r.longBylineText).split('•')[0].trim() || 'YouTube',
+                                            thumb: 'https://i.ytimg.com/vi/' + r.videoId + '/hqdefault.jpg',
+                                            durationSec: parseInt(r.lengthSeconds || '0', 10) || 0
+                                          });
+                                        }
+                                      }
+                                      if (Array.isArray(node)) {
+                                        for (var k = 0; k < node.length; k++) walk(node[k]);
+                                      } else {
+                                        var keys = Object.keys(node);
+                                        for (var j = 0; j < keys.length; j++) walk(node[keys[j]]);
+                                      }
+                                    }
+                                    walk(window.ytInitialData);
+                                  }
+
+                                  // 2. DOM uzerindeki tum /watch?v= linklerini yedek olarak tara
+                                  var links = document.querySelectorAll('a[href*="/watch?v="]');
+                                  for (var i = 0; i < links.length; i++) {
+                                    var href = links[i].getAttribute('href') || '';
+                                    var m = href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+                                    if (!m || seen[m[1]]) continue;
+
+                                    var container = links[i].closest('ytm-playlist-video-renderer, ytm-compact-video-renderer, ytm-video-with-context-renderer, .compact-media-item') || links[i].parentElement;
+                                    var title = (links[i].getAttribute('aria-label') || links[i].innerText || '').trim();
+                                    if (isBadTitle(title) && container) {
+                                      var h = container.querySelector('h4, h3, .compact-media-item-headline, span.yt-core-attributed-string');
+                                      if (h) title = (h.innerText || '').trim();
+                                    }
+                                    if (isBadTitle(title)) continue;
+
+                                    var artist = 'YouTube';
+                                    if (container) {
+                                      var by = container.querySelector('.compact-media-item-byline, .subhead, .ytm-badge-and-byline-item-byline');
+                                      if (by && by.innerText) artist = by.innerText.split('•')[0].trim();
+                                    }
+
+                                    seen[m[1]] = true;
+                                    songs.push({
+                                      id: m[1],
+                                      title: title,
+                                      artist: artist || 'YouTube',
+                                      thumb: 'https://i.ytimg.com/vi/' + m[1] + '/hqdefault.jpg',
+                                      durationSec: 0
+                                    });
+                                  }
+
+                                  return { title: plTitle || 'YouTube Listesi', songs: songs };
+                                }
+
+                                var lastCount = 0;
+                                var stableTicks = 0;
+                                var ticks = 0;
+                                var timer = setInterval(function() {
+                                  ticks++;
+                                  window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight);
+                                  var res = collectAll();
+                                  if (res.songs.length > 0 && res.songs.length === lastCount) {
+                                    stableTicks++;
+                                  } else {
+                                    lastCount = res.songs.length;
+                                    stableTicks = 0;
+                                  }
+                                  if ((res.songs.length > 0 && stableTicks >= 3) || ticks >= 20) {
+                                    clearInterval(timer);
+                                    if (res.songs.length > 0) {
+                                      BatoPlaylist.onPlaylistData(JSON.stringify(res));
+                                    }
+                                  }
+                                }, 650);
+                              })();
+                          """.trimIndent()
+                          view?.evaluateJavascript(js, null)
+                      }
+                  }
+
+                  (window.decorView as? ViewGroup)?.addView(wv, 0)
+                  plWebView = wv
+
+                  val timeout = Runnable {
+                      finishError("Liste zaman aşımına uğradı veya boş.")
+                  }
+                  plTimeout = timeout
+                  mainHandler.postDelayed(timeout, 20000)
+
+                  wv.loadUrl("https://m.youtube.com/playlist?list=$playlistId")
+              }
+
+              private fun checkWifiConnected(): Boolean {
+                  return try {
+                      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                      val network = cm.activeNetwork ?: return false
+                      val caps = cm.getNetworkCapabilities(network) ?: return false
+                      caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                  } catch (_: Throwable) {
+                      false
+                  }
+              }
+
+              private fun updateBgService(title: String, artist: String, thumb: String, isPlaying: Boolean) {
+                  try {
+                      val intent = Intent(this, MusicForegroundService::class.java).apply {
+                          action = MusicForegroundService.ACTION_UPDATE
+                          putExtra("title", title)
+                          putExtra("artist", artist)
+                          putExtra("thumb", thumb)
+                          putExtra("isPlaying", isPlaying)
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(intent)
+                      } else {
+                          startService(intent)
+                      }
+                  } catch (_: Throwable) {
+                  }
+              }
+
+              private fun cleanupDlWebView() {
+                  dlTimeout?.let { mainHandler.removeCallbacks(it) }
+                  dlTimeout = null
+                  dlWebView?.let { wv ->
+                      try {
+                          wv.stopLoading()
+                          wv.loadUrl("about:blank")
+                          (wv.parent as? ViewGroup)?.removeView(wv)
+                          wv.destroy()
+                      } catch (_: Throwable) {}
+                  }
+                  dlWebView = null
+              }
+
+              private fun cleanStreamUrl(rawUrl: String): String {
+                  return try {
+                      val uri = Uri.parse(rawUrl)
+                      val builder = uri.buildUpon().clearQuery()
+                      val skipKeys = setOf("range", "rn", "rbuf", "ump", "srfvp", "alr")
+                      for (name in uri.queryParameterNames) {
+                          if (name !in skipKeys) {
+                              val value = uri.getQueryParameter(name)
+                              if (value != null) builder.appendQueryParameter(name, value)
+                          }
+                      }
+                      builder.build().toString()
+                  } catch (_: Throwable) {
+                      rawUrl
+                  }
+              }
+
+              private fun downloadViaWebView(videoId: String, filePath: String, result: MethodChannel.Result) {
+                  cleanupDlWebView()
+                  val replied = AtomicBoolean(false)
+                  var fallbackStreamUrl: String? = null
+                  var fallbackHeaders: Map<String, String>? = null
+
+                  fun finish(errorMsg: String?) {
+                      if (replied.compareAndSet(false, true)) {
+                          mainHandler.post {
+                              cleanupDlWebView()
+                              result.success(errorMsg)
+                          }
+                      }
+                  }
+
+                  fun tryDownloadUrl(streamUrl: String, extraHeaders: Map<String, String>?, useRange: Boolean): Pair<Boolean, String?> {
+                      val cookies = CookieManager.getInstance().getCookie("https://m.youtube.com") ?: ""
+                      val tmpFile = File("$filePath.tmp")
+                      return try {
+                          val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                              requestMethod = "GET"
+                              instanceFollowRedirects = true
+                              connectTimeout = 15000
+                              readTimeout = 45000
+                              setRequestProperty("User-Agent", mobileUserAgent)
+                              setRequestProperty("Referer", "https://m.youtube.com/")
+                              setRequestProperty("Origin", "https://m.youtube.com")
+                              if (useRange) setRequestProperty("Range", "bytes=0-")
+                              extraHeaders?.forEach { (k, v) ->
+                                  if (!k.equals("Range", ignoreCase = true) && !k.equals("Host", ignoreCase = true)) {
+                                      setRequestProperty(k, v)
+                                  }
+                              }
+                              if (cookies.isNotEmpty()) setRequestProperty("Cookie", cookies)
+                          }
+                          val code = conn.responseCode
+                          if (code in 200..299) {
+                              tmpFile.parentFile?.mkdirs()
+                              conn.inputStream.use { input ->
+                                  FileOutputStream(tmpFile).use { output ->
+                                      val buf = ByteArray(32768)
+                                      var read: Int
+                                      while (input.read(buf).also { read = it } != -1) {
+                                          output.write(buf, 0, read)
+                                      }
+                                  }
+                              }
+                              conn.disconnect()
+                              if (tmpFile.exists() && tmpFile.length() > 15000) {
+                                  val target = File(filePath)
+                                  if (target.exists()) target.delete()
+                                  tmpFile.renameTo(target)
+                                  true to null
+                              } else {
+                                  tmpFile.delete()
+                                  false to "Dosya boş indi"
+                              }
+                          } else {
+                              conn.disconnect()
+                              false to "Sunucu hatası ($code)"
+                          }
+                      } catch (e: Throwable) {
+                          try { tmpFile.delete() } catch (_: Throwable) {}
+                          false to (e.message ?: "Bağlantı hatası")
+                      }
+                  }
+
+                  fun startHttpDownload(streamUrl: String, extraHeaders: Map<String, String>? = null) {
+                      mainHandler.post { cleanupDlWebView() }
+                      downloadExecutor.execute {
+                          var (ok, err) = tryDownloadUrl(streamUrl, extraHeaders, true)
+                          if (!ok) {
+                              val retry = tryDownloadUrl(streamUrl, extraHeaders, false)
+                              ok = retry.first
+                              err = retry.second
+                          }
+                          finish(if (ok) null else err)
+                      }
+                  }
+
+                  val wv = BackgroundWebView(this).apply {
+                      alpha = 0.01f
+                      isClickable = false
+                      isFocusable = false
+                      layoutParams = FrameLayout.LayoutParams(dp(360), dp(200))
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.mediaPlaybackRequiresUserGesture = false
+                      settings.loadsImagesAutomatically = false
+                      settings.userAgentString = mobileUserAgent
+                      webChromeClient = WebChromeClient()
+                  }
+
+                  val cm = CookieManager.getInstance()
+                  cm.setAcceptCookie(true)
+                  cm.setAcceptThirdPartyCookies(wv, true)
+
+                  val urlFound = AtomicBoolean(false)
+
+                  wv.addJavascriptInterface(object {
+                      @JavascriptInterface
+                      fun onDlUrl(url: String) {
+                          if (url.startsWith("http") && urlFound.compareAndSet(false, true)) {
+                              startHttpDownload(cleanStreamUrl(url))
+                          }
+                      }
+                  }, "BatoDl")
+
+                  wv.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          super.onPageFinished(view, url)
+                          val js = """
+                              (function() {
+                                function tryGet() {
+                                  try {
+                                    var pr = window.ytInitialPlayerResponse;
+                                    if (pr && pr.streamingData) {
+                                      var af = pr.streamingData.adaptiveFormats || [];
+                                      for (var i = 0; i < af.length; i++) {
+                                        if (af[i].url && af[i].mimeType && af[i].mimeType.indexOf('audio/mp4') === 0) {
+                                          BatoDl.onDlUrl(af[i].url);
+                                          return true;
+                                        }
+                                      }
+                                      for (var i = 0; i < af.length; i++) {
+                                        if (af[i].url && af[i].mimeType && af[i].mimeType.indexOf('audio/') === 0) {
+                                          BatoDl.onDlUrl(af[i].url);
+                                          return true;
+                                        }
+                                      }
+                                    }
+                                  } catch(e) {}
+                                  try {
+                                    var skipBtn = document.querySelector('.ytp-ad-skip-button, .ytp-skip-ad-button, .ytp-ad-skip-button-modern');
+                                    if (skipBtn) skipBtn.click();
+                                    var v = document.querySelector('video');
+                                    if (v) { v.muted = true; v.volume = 0; v.play().catch(function(){}); }
+                                    var btn = document.querySelector('.ytp-large-play-button, button[aria-label*="Oynat"], button[aria-label*="Play"]');
+                                    if (btn) btn.click();
+                                  } catch(e) {}
+                                  return false;
+                                }
+                                if (!tryGet()) {
+                                  var c = 0;
+                                  var t = setInterval(function() {
+                                    c++;
+                                    if (tryGet() || c > 28) clearInterval(t);
+                                  }, 450);
+                                }
+                              })();
+                          """.trimIndent()
+                          view?.evaluateJavascript(js, null)
+                      }
+
+                      override fun shouldInterceptRequest(
+                          view: WebView?,
+                          request: WebResourceRequest?
+                      ): WebResourceResponse? {
+                          val url = request?.url?.toString() ?: return null
+                          val lower = url.lowercase()
+                          if (lower.contains("googlevideo.com/videoplayback") &&
+                              !lower.contains("oad=") && !lower.contains("adformat=")
+                          ) {
+                              val isAudio = lower.contains("mime=audio") ||
+                                  lower.contains("mime%3daudio") ||
+                                  lower.contains("itag=140") ||
+                                  lower.contains("itag=139") ||
+                                  lower.contains("itag=251") ||
+                                  lower.contains("itag=250") ||
+                                  lower.contains("itag=249")
+                              if (isAudio && urlFound.compareAndSet(false, true)) {
+                                  startHttpDownload(cleanStreamUrl(url), request.requestHeaders)
+                              } else if (fallbackStreamUrl == null) {
+                                  fallbackStreamUrl = cleanStreamUrl(url)
+                                  fallbackHeaders = request.requestHeaders
+                              }
+                          }
+                          return super.shouldInterceptRequest(view, request)
+                      }
+                  }
+
+                  (window.decorView as? ViewGroup)?.addView(wv, 0)
+                  dlWebView = wv
+
+                  val timeout = Runnable {
+                      val fb = fallbackStreamUrl
+                      if (fb != null && urlFound.compareAndSet(false, true)) {
+                          startHttpDownload(fb, fallbackHeaders)
+                      } else if (urlFound.compareAndSet(false, true)) {
+                          finish("Ses akışı yakalanamadı (Zaman aşımı)")
+                      }
+                  }
+                  dlTimeout = timeout
+                  mainHandler.postDelayed(timeout, 14000)
+
+                  wv.loadUrl("https://m.youtube.com/watch?v=$videoId")
+              }
+
+              private fun ensurePlayerWebView(): BackgroundWebView {
+                  playerWebView?.let { return it }
+
+                  val wv = BackgroundWebView(this).apply {
+                      alpha = 0.01f
+                      translationX = -5000f
+                      layoutParams = FrameLayout.LayoutParams(dp(360), dp(200))
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.cacheMode = WebSettings.LOAD_DEFAULT
+                      settings.mediaPlaybackRequiresUserGesture = false
+                      settings.loadsImagesAutomatically = false
+                      settings.userAgentString = mobileUserAgent
+                      webChromeClient = WebChromeClient()
+                  }
+
+                  val cm = CookieManager.getInstance()
+                  cm.setAcceptCookie(true)
+                  cm.setAcceptThirdPartyCookies(wv, true)
+
+                  wv.addJavascriptInterface(object {
+                      @JavascriptInterface
+                      fun onState(playing: Boolean, pos: Double, dur: Double, ended: Boolean) {
+                          mainHandler.post {
+                              methodChannel?.invokeMethod(
+                                  "onPlayerState",
+                                  mapOf(
+                                      "playing" to playing,
+                                      "position" to pos.toInt(),
+                                      "duration" to dur.toInt(),
+                                      "ended" to ended
+                                  )
+                              )
+                          }
+                      }
+                  }, "BatoPlayer")
+
+                  wv.webViewClient = object : WebViewClient() {
+                      override fun shouldInterceptRequest(
+                          view: WebView?,
+                          request: WebResourceRequest?
+                      ): WebResourceResponse? {
+                          val url = request?.url?.toString() ?: return null
+                          val lower = url.lowercase()
+                          val isAdUrl = lower.contains("oad=") ||
+                              lower.contains("adformat=") ||
+                              adAndHeavyBlocks.any { lower.contains(it) }
+
+                          if (isAdUrl) {
+                              return WebResourceResponse(
+                                  "text/plain",
+                                  "utf-8",
+                                  ByteArrayInputStream(ByteArray(0))
+                              )
+                          }
+                          return super.shouldInterceptRequest(view, request)
+                      }
+
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          super.onPageFinished(view, url)
+                          if (url == null || !url.contains("watch?v=")) return
+                          val js = """
+                              (function() {
+                                window.__batoUserPaused = false;
+                                if (window.__batoTimer) clearInterval(window.__batoTimer);
+                                var endedSent = false;
+                                window.__batoTimer = setInterval(function() {
+                                  try {
+                                    var playerEl = document.querySelector('.html5-video-player');
+                                    var isAd = playerEl && (playerEl.classList.contains('ad-showing') || playerEl.classList.contains('ad-interrupting'));
+                                    var skipBtn = document.querySelector('.ytp-ad-skip-button, .ytp-skip-ad-button, .ytp-ad-skip-button-modern');
+                                    if (skipBtn) skipBtn.click();
+
+                                    var v = document.querySelector('video');
+                                    if (!v) return;
+
+                                    if (isAd) {
+                                      v.muted = true;
+                                      if (isFinite(v.duration) && v.duration > 0) {
+                                        v.currentTime = v.duration;
+                                      }
+                                      return;
+                                    }
+
+                                    if (v.muted) v.muted = false;
+                                    v.volume = 1.0;
+
+                                    if (v.paused && v.currentTime < 1 && !window.__batoUserPaused) {
+                                      v.play().catch(function(){});
+                                    }
+
+                                    var isPlaying = !v.paused && !v.ended && v.readyState > 2;
+                                    var pos = isNaN(v.currentTime) ? 0 : v.currentTime;
+                                    var dur = isNaN(v.duration) ? 0 : v.duration;
+                                    var isEnded = v.ended || (dur > 5 && pos >= dur - 0.8);
+
+                                    if (isEnded && !endedSent) {
+                                      endedSent = true;
+                                      BatoPlayer.onState(false, pos, dur, true);
+                                    } else if (!isEnded) {
+                                      endedSent = false;
+                                      BatoPlayer.onState(isPlaying, pos, dur, false);
+                                    }
+                                  } catch(e) {}
+                                }, 250);
+                              })();
+                          """.trimIndent()
+                          view?.evaluateJavascript(js, null)
+                      }
+                  }
+
+                  val root = window.decorView as? ViewGroup
+                  root?.addView(wv)
+                  playerWebView = wv
+                  return wv
+              }
+
+              private fun playInWebView(videoId: String) {
+                  val wv = ensurePlayerWebView()
+                  wv.loadUrl("https://m.youtube.com/watch?v=$videoId")
+              }
+
+              private fun showYouTubeLoginDialog(result: MethodChannel.Result) {
+                  var replied = false
+                  val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar)
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.BLACK)
+                      fitsSystemWindows = true
+                  }
+
+                  val topBar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setBackgroundColor(Color.parseColor("#181818"))
+                      setPadding(dp(10), dp(36), dp(10), dp(10))
+                  }
+
+                  val btnClose = Button(this).apply {
+                      text = "Kapat"
+                      setBackgroundColor(Color.parseColor("#333333"))
+                      setTextColor(Color.WHITE)
+                      layoutParams = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          dp(46)
+                      ).apply { rightMargin = dp(8) }
+                      setOnClickListener {
+                          dialog.dismiss()
+                          if (!replied) {
+                              replied = true
+                              result.success(false)
+                          }
+                      }
+                  }
+
+                  val webView = WebView(this).apply {
+                      layoutParams = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          0,
+                          1f
+                      )
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.userAgentString = mobileUserAgent
+                      webViewClient = WebViewClient()
+                  }
+
+                  val cm = CookieManager.getInstance()
+                  cm.setAcceptCookie(true)
+                  cm.setAcceptThirdPartyCookies(webView, true)
+
+                  val btnSave = Button(this).apply {
+                      text = "Girişi Tamamla ve Kaydet"
+                      setBackgroundColor(Color.parseColor("#FF0033"))
+                      setTextColor(Color.WHITE)
+                      layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
+                      setOnClickListener {
+                          cm.flush()
+                          val cookies = cm.getCookie("https://m.youtube.com") ?: ""
+                          val ok = cookies.isNotEmpty()
+                          dialog.dismiss()
+                          if (!replied) {
+                              replied = true
+                              result.success(ok)
+                          }
+                      }
+                  }
+
+                  dialog.setOnCancelListener {
+                      if (!replied) {
+                          replied = true
+                          result.success(false)
+                      }
+                  }
+
+                  topBar.addView(btnClose)
+                  topBar.addView(btnSave)
+                  layout.addView(topBar)
+                  layout.addView(webView)
+                  dialog.setContentView(
+                      layout,
+                      ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      )
+                  )
+                  dialog.show()
+
+                  webView.loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&continue=https://m.youtube.com/")
+              }
+
+              override fun onDestroy() {
+                  try {
+                      cleanupPlWebView()
+                      cleanupDlWebView()
+                      MusicForegroundService.onAction = null
+                      stopService(Intent(this, MusicForegroundService::class.java))
+                      playerWebView?.destroy()
+                  } catch (_: Throwable) {
+                  }
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          # Gradle ayarlarini guncelle (minSdk 23)
+          if [ -f android/app/build.gradle.kts ]; then
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/g' android/app/build.gradle.kts
+          elif [ -f android/app/build.gradle ]; then
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 23/g' android/app/build.gradle
+            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 23/g' android/app/build.gradle
+          fi
+
+          # BatoMuzik ikonunu kodla (SVG) olustur ve Android boyutlarina cevir
+          sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin
+          cat << 'EOF' > icon.svg
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+            <defs>
+              <radialGradient id="glow" cx="50%" cy="44%" r="44%">
+                <stop offset="0%" stop-color="#FF0033" stop-opacity="0.6"/>
+                <stop offset="65%" stop-color="#CC0022" stop-opacity="0.22"/>
+                <stop offset="100%" stop-color="#0A0A0A" stop-opacity="0"/>
+              </radialGradient>
+              <radialGradient id="redCircle" cx="45%" cy="35%" r="65%">
+                <stop offset="0%" stop-color="#FF1A40"/>
+                <stop offset="72%" stop-color="#D40024"/>
+                <stop offset="100%" stop-color="#8F0018"/>
+              </radialGradient>
+            </defs>
+            <rect width="1024" height="1024" fill="#0A0A0A"/>
+            <circle cx="512" cy="445" r="415" fill="url(#glow)"/>
+            <circle cx="512" cy="445" r="295" fill="url(#redCircle)"/>
+            <circle cx="512" cy="445" r="268" fill="none" stroke="#FF4D6A" stroke-width="5" stroke-opacity="0.35"/>
+            <circle cx="512" cy="445" r="242" fill="none" stroke="#660011" stroke-width="4" stroke-opacity="0.45"/>
+            <path d="M 405,365 L 405,295 L 515,295 C 605,295 625,348 615,392 C 608,422 585,438 560,445 C 590,453 618,476 622,516 C 626,570 595,598 515,598 L 405,598 L 405,528"
+                  fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M 466,378 L 578,445 L 466,512 Z"
+                  fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linejoin="round"/>
+            <path d="M 428,408 A 54,54 0 0,0 428,482"
+                  fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round"/>
+            <path d="M 392,384 A 86,86 0 0,0 392,506"
+                  fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round"/>
+            <text x="512" y="875" text-anchor="middle" fill="#FFFFFF"
+                  font-family="DejaVu Sans, Liberation Sans, sans-serif"
+                  font-weight="bold" font-size="112" letter-spacing="2">BatoMuzik</text>
+          </svg>
+          EOF
+
+          rm -rf android/app/src/main/res/mipmap-anydpi*
+          for entry in "mipmap-mdpi:48" "mipmap-hdpi:72" "mipmap-xhdpi:96" "mipmap-xxhdpi:144" "mipmap-xxxhdpi:192"; do
+            folder="${entry%%:*}"
+            px="${entry##*:}"
+            mkdir -p "android/app/src/main/res/$folder"
+            rsvg-convert -w "$px" -h "$px" icon.svg -o "android/app/src/main/res/$folder/ic_launcher.png"
+          done
+          rm -f icon.svg
+
+          # AndroidManifest.xml izinleri ve arka plan servisi
+          python3 - << 'EOF'
+          path = "android/app/src/main/AndroidManifest.xml"
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          perms = """    <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+                  <intent>
+                      <action android:name="com.google.android.googlequicksearchbox.MUSIC_SEARCH" />
+                  </intent>
+              </queries>
+          """
+
+          services = """        <service
+                      android:name=".MusicForegroundService"
+                      android:foregroundServiceType="mediaPlayback"
+                      android:exported="false" />
+          """
+
+          text = text.replace("<application", perms + '\n    <application android:usesCleartextTraffic="true"', 1)
+          text = text.replace("</application>", services + "\n    </application>", 1)
+          text = text.replace('android:label="ytm_player"', 'android:label="BatoMuzik"')
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(text)
+          EOF
+
+      - name: Paketleri yukle ve APK derle
+        run: |
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+
+      - name: APK dosyasini yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: BatoMuzik-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
