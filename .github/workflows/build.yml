@@ -558,41 +558,7 @@ jobs:
                                   var seen = {};
                                   var plTitle = (document.title || '').replace(' - YouTube', '').trim();
 
-                                  // 1. Mobil DOM (ytm-playlist-video-renderer) - gercek baslik ve sanatci
-                                  var rows = document.querySelectorAll('ytm-playlist-video-renderer, ytm-compact-video-renderer');
-                                  for (var i = 0; i < rows.length; i++) {
-                                    var row = rows[i];
-                                    var link = row.querySelector('a[href*="/watch?v="]');
-                                    if (!link) continue;
-                                    var href = link.getAttribute('href') || '';
-                                    var m = href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-                                    if (!m || seen[m[1]]) continue;
-
-                                    var titleEl = row.querySelector('h4, h3, .compact-media-item-headline, span.yt-core-attributed-string');
-                                    var title = titleEl ? (titleEl.innerText || '').trim() : '';
-                                    if (isBadTitle(title)) {
-                                      var spans = row.querySelectorAll('span, h4, h3');
-                                      for (var s = 0; s < spans.length; s++) {
-                                        var cand = (spans[s].innerText || '').trim();
-                                        if (!isBadTitle(cand)) { title = cand; break; }
-                                      }
-                                    }
-                                    if (isBadTitle(title)) continue;
-
-                                    var bylineEl = row.querySelector('.compact-media-item-byline, .subhead, .ytm-badge-and-byline-item-byline');
-                                    var artist = bylineEl ? (bylineEl.innerText || '').split('•')[0].trim() : 'YouTube';
-
-                                    seen[m[1]] = true;
-                                    songs.push({
-                                      id: m[1],
-                                      title: title,
-                                      artist: artist || 'YouTube',
-                                      thumb: 'https://i.ytimg.com/vi/' + m[1] + '/hqdefault.jpg',
-                                      durationSec: 0
-                                    });
-                                  }
-
-                                  // 2. ytInitialData yedek
+                                  // 1. ytInitialData icinden tum olasi mobil/masaustu renderer'lari tara
                                   if (window.ytInitialData) {
                                     try {
                                       var metaTitle = window.ytInitialData.metadata &&
@@ -603,21 +569,21 @@ jobs:
 
                                     function walk(node) {
                                       if (!node || typeof node !== 'object') return;
-                                      if (node.playlistVideoRenderer && node.playlistVideoRenderer.videoId) {
-                                        var r = node.playlistVideoRenderer;
-                                        var vid = r.videoId;
-                                        if (!seen[vid]) {
-                                          var t = readText(r.title).trim();
-                                          if (!isBadTitle(t)) {
-                                            seen[vid] = true;
-                                            songs.push({
-                                              id: vid,
-                                              title: t,
-                                              artist: readText(r.shortBylineText).trim() || 'YouTube',
-                                              thumb: 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg',
-                                              durationSec: parseInt(r.lengthSeconds || '0', 10) || 0
-                                            });
-                                          }
+                                      var r = node.playlistVideoRenderer ||
+                                              node.playlistPanelVideoRenderer ||
+                                              node.compactVideoRenderer ||
+                                              node.videoWithContextRenderer;
+                                      if (r && r.videoId && !seen[r.videoId]) {
+                                        var t = readText(r.title || r.headline).trim();
+                                        if (!isBadTitle(t)) {
+                                          seen[r.videoId] = true;
+                                          songs.push({
+                                            id: r.videoId,
+                                            title: t,
+                                            artist: readText(r.shortBylineText || r.longBylineText).split('•')[0].trim() || 'YouTube',
+                                            thumb: 'https://i.ytimg.com/vi/' + r.videoId + '/hqdefault.jpg',
+                                            durationSec: parseInt(r.lengthSeconds || '0', 10) || 0
+                                          });
                                         }
                                       }
                                       if (Array.isArray(node)) {
@@ -628,6 +594,37 @@ jobs:
                                       }
                                     }
                                     walk(window.ytInitialData);
+                                  }
+
+                                  // 2. DOM uzerindeki tum /watch?v= linklerini yedek olarak tara
+                                  var links = document.querySelectorAll('a[href*="/watch?v="]');
+                                  for (var i = 0; i < links.length; i++) {
+                                    var href = links[i].getAttribute('href') || '';
+                                    var m = href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+                                    if (!m || seen[m[1]]) continue;
+
+                                    var container = links[i].closest('ytm-playlist-video-renderer, ytm-compact-video-renderer, ytm-video-with-context-renderer, .compact-media-item') || links[i].parentElement;
+                                    var title = (links[i].getAttribute('aria-label') || links[i].innerText || '').trim();
+                                    if (isBadTitle(title) && container) {
+                                      var h = container.querySelector('h4, h3, .compact-media-item-headline, span.yt-core-attributed-string');
+                                      if (h) title = (h.innerText || '').trim();
+                                    }
+                                    if (isBadTitle(title)) continue;
+
+                                    var artist = 'YouTube';
+                                    if (container) {
+                                      var by = container.querySelector('.compact-media-item-byline, .subhead, .ytm-badge-and-byline-item-byline');
+                                      if (by && by.innerText) artist = by.innerText.split('•')[0].trim();
+                                    }
+
+                                    seen[m[1]] = true;
+                                    songs.push({
+                                      id: m[1],
+                                      title: title,
+                                      artist: artist || 'YouTube',
+                                      thumb: 'https://i.ytimg.com/vi/' + m[1] + '/hqdefault.jpg',
+                                      durationSec: 0
+                                    });
                                   }
 
                                   return { title: plTitle || 'YouTube Listesi', songs: songs };
